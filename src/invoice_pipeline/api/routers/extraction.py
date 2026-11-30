@@ -9,7 +9,6 @@ from PIL import Image, UnidentifiedImageError
 from invoice_pipeline.queue.jobs import arq_job_id
 from invoice_pipeline.queue.pool import get_redis_pool
 import uuid
-import aiofiles
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -23,6 +22,8 @@ from invoice_pipeline.api.schema.responses import (
 from invoice_pipeline.db.engine import get_async_session
 from invoice_pipeline.db.operations import create_job, query_job
 from invoice_pipeline.config import UPLOADS_DIR
+from invoice_pipeline.storage.client import get_s3_client
+from invoice_pipeline.storage.operations import save_upload_s3
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/extraction", tags=["extraction"])
@@ -120,19 +121,14 @@ async def _find_batch_duplicates(files: list[UploadFile]) -> list[UploadFile]:
 
 
 def _build_file_key(fmt: str) -> str:
-    key = f"{uuid.uuid4()}.{fmt}"
+    key = f"uploads/{uuid.uuid4()}.{fmt}"
     return key
-
-
-async def _save_upload(file: UploadFile, key: str) -> None:
-    async with aiofiles.open(UPLOADS_DIR / key, "wb") as out:
-        while chunk := await file.read(1024 * 1024):
-            await out.write(chunk)
 
 
 @router.post("/upload_image")
 async def upload(
     files: list[UploadFile],
+    s3_client=Depends(get_s3_client),
     session: AsyncSession = Depends(get_async_session),
     pool: ArqRedis = Depends(get_redis_pool),
 ) -> UploadResponse:
@@ -140,7 +136,7 @@ async def upload(
     created_jobs = []
     for file, fmt in upload_checks.accepted:
         key = _build_file_key(fmt)
-        await _save_upload(file, key)
+        await save_upload_s3(s3_client, file, key, f"image/{fmt}")
         job = await create_job(session, key)
         created_jobs.append(job)
         arq_job = await pool.enqueue_job(
