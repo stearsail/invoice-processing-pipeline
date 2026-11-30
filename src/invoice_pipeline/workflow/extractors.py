@@ -5,7 +5,7 @@ import logging
 
 from pydantic import ValidationError
 from invoice_pipeline.workflow.error_categories import categorize_error
-from invoice_pipeline.workflow.images import load_image_b64
+from invoice_pipeline.workflow.images import encode_image_b64
 from invoice_pipeline.schema import Invoice, WireInvoice
 from langchain_anthropic import ChatAnthropic
 from openai import AsyncOpenAI
@@ -43,10 +43,10 @@ class SpecialistExtractor:
         self._model_name = model_name
         self._seed = seed
 
-    async def extract_invoice(self, img_path: str) -> ExtractionResult:
+    async def extract_invoice(self, img: bytes) -> ExtractionResult:
         response = None
         try:
-            img_b64, mime_type = await asyncio.to_thread(load_image_b64, img_path)
+            img_b64, mime_type = await asyncio.to_thread(encode_image_b64, img)
             response = await self._client.chat.completions.create(
                 model=self._model_name,
                 messages=[
@@ -130,10 +130,10 @@ class FrontierExtractor:
         self._model_name = model_name
 
     async def extract_invoice(
-        self, img_path: str, extra_context: str = ""
+        self, img: bytes, extra_context: str = ""
     ) -> ExtractionResult:
         try:
-            img_b64, mime_type = await asyncio.to_thread(load_image_b64, img_path)
+            img_b64, mime_type = await asyncio.to_thread(encode_image_b64, img)
             message = {
                 "role": "user",
                 "content": [

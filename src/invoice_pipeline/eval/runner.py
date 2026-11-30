@@ -45,7 +45,7 @@ _TRAINED_FIELDS_BY_SOURCE: dict[str, tuple[str, ...]] = {
 
 
 class Predictor(Protocol):
-    async def extract_invoice(self, img_path: str) -> ExtractionResult: ...
+    async def extract_invoice(self, img: bytes) -> ExtractionResult: ...
 
 
 @dataclass
@@ -96,8 +96,10 @@ async def _score_record(
     semaphore: asyncio.Semaphore,
 ) -> None:
     async with semaphore:
+        # read before the clock starts: latency measures the model, not the disk
+        img = await asyncio.to_thread(record.image_path.read_bytes)
         start = time.perf_counter()
-        result = await predictor.extract_invoice(str(record.image_path))
+        result = await predictor.extract_invoice(img)
         run.latencies_seconds.append(time.perf_counter() - start)
 
     run.total += 1

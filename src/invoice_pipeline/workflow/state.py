@@ -17,6 +17,6 @@ class ExtractionRecord:
 
 class State(TypedDict):
     job_id: int
-    image: str
+    image: bytes
     extractions: list[ExtractionRecord]
     selected: int | None

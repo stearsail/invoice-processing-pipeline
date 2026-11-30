@@ -10,11 +10,11 @@ class ExtractionResult:
     error: str | None = None
 
 
-async def run_extraction(job_id: int, img_path: str) -> ExtractionResult:
+async def run_extraction(job_id: int, img: bytes) -> ExtractionResult:
     final_state = await graph.ainvoke(
         input={
             "job_id": job_id,
-            "image": img_path,
+            "image": img,
             "extractions": [],
             "selected": None,
         }
