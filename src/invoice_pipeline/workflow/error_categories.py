@@ -1,6 +1,7 @@
 import json
 from PIL import UnidentifiedImageError
 import sqlalchemy.exc
+import botocore.exceptions
 import anthropic
 import openai
 from pydantic import ValidationError
@@ -17,6 +18,9 @@ _RETRYABLE_EXCEPTIONS = (
     TimeoutError,
     sqlalchemy.exc.OperationalError,
     sqlalchemy.exc.TimeoutError,
+    botocore.exceptions.EndpointConnectionError,
+    botocore.exceptions.ConnectTimeoutError,
+    botocore.exceptions.ReadTimeoutError,
 )
 
 _FILE_EXCEPTIONS = (
