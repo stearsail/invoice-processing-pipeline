@@ -1,13 +1,17 @@
 import asyncio
+from contextlib import AsyncExitStack
 
+import aioboto3
 from arq import Retry, cron
 from arq.connections import RedisSettings
 from arq.jobs import Job as ArqJob, JobStatus
 from sqlalchemy.exc import OperationalError
+from invoice_pipeline.storage.client import build_s3_client
+from invoice_pipeline.storage.operations import get_upload_s3
 from invoice_pipeline.workflow.error_categories import categorize_error
 from invoice_pipeline import config
 import logging
-from invoice_pipeline.workflow.runner import run_extraction
+from invoice_pipeline.workflow.runner import ExtractionResult, run_extraction
 from invoice_pipeline.db.engine import session_factory
 from invoice_pipeline.db.operations import (
     mark_job_orphaned,
@@ -16,7 +20,6 @@ from invoice_pipeline.db.operations import (
     update_job,
 )
 from invoice_pipeline.config import (
-    UPLOADS_DIR,
     JOB_TIMEOUT_S,
     EXTRACTION_DEADLINE_S,
     WORKER_HEALTH_CHECK_INTERVAL_S,
@@ -49,12 +52,12 @@ def _describe_error(exc: BaseException) -> str:
     return f"{name}: {message}" if message else name
 
 
-async def _run_extraction_job(job_id: int, file_key: str) -> None:
-    img_path = str(UPLOADS_DIR / file_key)
-    return await run_extraction(job_id=job_id, img_path=img_path)
+async def _run_extraction_job(s3_client, job_id: int, key: str) -> ExtractionResult:
+    img = await get_upload_s3(s3_client=s3_client, key=key)
+    return await run_extraction(job_id=job_id, img=img)
 
 
-async def process_job(ctx, job_id, file_key):
+async def process_job(ctx, job_id, key):
     try:
         async with session_factory() as session:
             extractions = await query_extractions(session, job_id)
@@ -78,7 +81,7 @@ async def process_job(ctx, job_id, file_key):
             )
             return
         async with asyncio.timeout(EXTRACTION_DEADLINE_S):
-            result = await _run_extraction_job(job_id, file_key)
+            result = await _run_extraction_job(ctx["s3_client"], job_id, key)
     except Exception as e:
         if (
             ctx["job_try"] < WorkerSettings.max_tries
@@ -134,8 +137,24 @@ async def reap_orphaned_jobs(ctx) -> int:
     return reaped
 
 
+async def startup(ctx):
+    stack = AsyncExitStack()
+    session = aioboto3.Session()
+    s3_client = await stack.enter_async_context(
+        build_s3_client(session, endpoint_url=config.S3_ENDPOINT_URL)
+    )
+    ctx["s3_client"] = s3_client
+    ctx["s3_stack"] = stack
+
+
+async def shutdown(ctx) -> None:
+    await ctx["s3_stack"].aclose()
+
+
 class WorkerSettings:
     redis_settings = RedisSettings(host=config.REDIS_HOST, port=config.REDIS_PORT)
+    on_startup = startup
+    on_shutdown = shutdown
     functions = [process_job]
     cron_jobs = [
         cron(reap_orphaned_jobs, minute=set(range(0, 60, 5)), run_at_startup=True)
