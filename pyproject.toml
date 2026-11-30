@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "aioboto3>=15.5.0",
     "aiofiles>=25.1.0",
     "arq>=0.28.0",
     "fastapi[standard]>=0.139.0",
@@ -37,6 +38,7 @@ dev = [
     "alembic>=1.18.5",
     "jupyter>=1.1.1",
     "modal>=1.5.2",
+    "moto[server]>=5.2.6",
     "pandas>=2.3.3",
     "pytest>=9.1.1",
     "ruff>=0.15.20",
