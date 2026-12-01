@@ -129,7 +129,7 @@ services:
     environment:
       AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY in .env}
       AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY in .env}
-      AWS_DEFAULT_REGION: "eu-central-1"
+      AWS_DEFAULT_REGION: "us-east-1"
       S3_BUCKET: ${S3_BUCKET:?set S3_BUCKET in .env}
     entrypoint: ["sh", "-c"]
     command:
