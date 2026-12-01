@@ -34,8 +34,6 @@ services:
     restart: unless-stopped
   worker:
     build: .
-    volumes:
-      - ./data/uploads:/app/data/uploads
     command: arq invoice_pipeline.queue.worker.WorkerSettings
     environment:
       POSTGRES_HOST: "db"
@@ -63,8 +61,6 @@ services:
     restart: unless-stopped
   backend:
     build: .
-    volumes:
-      - ./data/uploads:/app/data/uploads
     ports:
       - "8001:8001"
     environment:
