@@ -11,6 +11,7 @@ HealthStatus = Literal["ok", "unavailable"]
 class HealthResponse(BaseModel):
     database: HealthStatus
     redis: HealthStatus
+    storage: HealthStatus
 
 
 class JobCreation(BaseModel):
