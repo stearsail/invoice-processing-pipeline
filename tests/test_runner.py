@@ -35,7 +35,7 @@ async def test_run_extraction_reports_complete_when_an_invoice_is_selected(
     graph = _fake_graph({"extractions": [_record(invoice=MagicMock())], "selected": 0})
     monkeypatch.setattr(runner, "graph", graph)
 
-    result = await runner.run_extraction(job_id=1, img_path="fake.png")
+    result = await runner.run_extraction(job_id=1, img=b"image-bytes")
 
     assert result.status == "complete"
     assert result.error is None
@@ -47,11 +47,11 @@ async def test_run_extraction_seeds_every_key_the_nodes_read(monkeypatch):
     graph = _fake_graph({"extractions": [_record(invoice=MagicMock())], "selected": 0})
     monkeypatch.setattr(runner, "graph", graph)
 
-    await runner.run_extraction(job_id=42, img_path="uploads/a1b2.png")
+    await runner.run_extraction(job_id=42, img=b"\x89PNG...")
 
     assert graph.ainvoke.await_args.kwargs["input"] == {
         "job_id": 42,
-        "image": "uploads/a1b2.png",
+        "image": b"\x89PNG...",
         "extractions": [],
         "selected": None,
     }
@@ -70,7 +70,7 @@ async def test_run_extraction_reports_failure_with_joined_parse_errors(monkeypat
     )
     monkeypatch.setattr(runner, "graph", graph)
 
-    result = await runner.run_extraction(job_id=1, img_path="fake.png")
+    result = await runner.run_extraction(job_id=1, img=b"image-bytes")
 
     assert result.status == "extraction_failed"
     assert result.error == "invalid_output: not json; rejected_input: 400"

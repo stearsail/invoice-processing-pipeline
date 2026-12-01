@@ -6,12 +6,11 @@ import anthropic
 import httpx
 import openai
 import pytest
-from PIL import UnidentifiedImageError
 from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import AIMessage
 from pydantic import ValidationError
 
-from invoice_pipeline.workflow import extractors
+from invoice_pipeline.workflow import extractors, images
 from invoice_pipeline.workflow.extractors import (
     FrontierExtractor,
     SpecialistExtractor,
@@ -99,7 +98,7 @@ def anyio_backend():
 @pytest.fixture(autouse=True)
 def no_real_image_io(monkeypatch):
     monkeypatch.setattr(
-        extractors, "load_image_b64", lambda path: ("fakeb64", "image/png")
+        extractors, "encode_image_b64", lambda data: ("fakeb64", "image/png")
     )
 
 
@@ -122,7 +121,7 @@ async def test_specialist_parses_valid_json_into_invoice():
     invoice = _invoice()
     extractor = _specialist(_fake_specialist_client(invoice.model_dump_json()))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.parse_error is None
     # our own parse of the raw text, not langchain's WireInvoice
@@ -134,7 +133,7 @@ async def test_specialist_parses_valid_json_into_invoice():
 async def test_specialist_reports_parse_error_on_invalid_json():
     extractor = _specialist(_fake_specialist_client("not valid json"))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.invoice is None
     assert result.parse_error.startswith("invalid_output:")
@@ -146,7 +145,7 @@ async def test_specialist_reraises_connectivity_errors_for_arq_retry():
     extractor = _specialist(_fake_specialist_client_raising(exc))
 
     with pytest.raises(openai.APIConnectionError):
-        await extractor.extract_invoice("fake.png")
+        await extractor.extract_invoice(b"image-bytes")
 
 
 @pytest.mark.anyio
@@ -155,7 +154,7 @@ async def test_specialist_sends_wire_schema_via_response_format():
     client = _fake_specialist_client(invoice.model_dump_json())
     extractor = _specialist(client)
 
-    await extractor.extract_invoice("fake.png")
+    await extractor.extract_invoice(b"image-bytes")
 
     kwargs = client.chat.completions.create.await_args.kwargs
     assert kwargs["response_format"] == {
@@ -185,7 +184,7 @@ async def test_specialist_keeps_three_decimal_amounts_exact():
     }"""
     extractor = _specialist(_fake_specialist_client(raw))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.parse_error is None
     assert result.invoice.grand_total == Decimal("12.500")
@@ -210,7 +209,7 @@ async def test_specialist_rejects_non_canonical_wire_amounts(amount):
     }}"""
     extractor = _specialist(_fake_specialist_client(raw))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.invoice is None
     assert result.parse_error.startswith("invalid_output")
@@ -225,7 +224,7 @@ async def test_specialist_rejects_non_canonical_optional_amount():
     }"""
     extractor = _specialist(_fake_specialist_client(raw))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.invoice is None
     assert result.parse_error.startswith("invalid_output")
@@ -239,7 +238,7 @@ async def test_specialist_parses_negative_grand_total_from_wire_response():
     }"""
     extractor = _specialist(_fake_specialist_client(raw))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.parse_error is None
     assert result.invoice.grand_total == Decimal("-1500.00")
@@ -257,7 +256,7 @@ async def test_specialist_applies_schema_discount_rule(wire_discount):
     }}"""
     extractor = _specialist(_fake_specialist_client(raw))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.parse_error is None
     assert isinstance(result.invoice.discount, Decimal)
@@ -276,7 +275,7 @@ async def test_specialist_keeps_null_amounts_null():
     }"""
     extractor = _specialist(_fake_specialist_client(raw))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.parse_error is None
     assert result.invoice.subtotal is None
@@ -291,7 +290,7 @@ async def test_specialist_sends_configured_model_name():
     client = _fake_specialist_client(invoice.model_dump_json())
     extractor = _specialist(client)
 
-    await extractor.extract_invoice("fake.png")
+    await extractor.extract_invoice(b"image-bytes")
 
     assert client.chat.completions.create.await_args.kwargs["model"] == "test-model"
 
@@ -302,7 +301,7 @@ async def test_specialist_sends_configured_seed():
     client = _fake_specialist_client(invoice.model_dump_json())
     extractor = _specialist(client, seed=42)
 
-    await extractor.extract_invoice("fake.png")
+    await extractor.extract_invoice(b"image-bytes")
 
     assert client.chat.completions.create.await_args.kwargs["seed"] == 42
 
@@ -313,7 +312,7 @@ async def test_specialist_defaults_to_no_seed():
     client = _fake_specialist_client(invoice.model_dump_json())
     extractor = _specialist(client)
 
-    await extractor.extract_invoice("fake.png")
+    await extractor.extract_invoice(b"image-bytes")
 
     assert client.chat.completions.create.await_args.kwargs["seed"] is None
 
@@ -323,7 +322,7 @@ async def test_frontier_returns_structured_invoice():
     invoice = _invoice()
     extractor = _frontier(_fake_frontier_client(invoice))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.parse_error is None
     assert result.invoice == invoice
@@ -335,7 +334,7 @@ async def test_frontier_reraises_unexpected_errors_instead_of_falling_back():
     extractor = _frontier(_fake_frontier_client(raises=True))
 
     with pytest.raises(RuntimeError, match="frontier boom"):
-        await extractor.extract_invoice("fake.png")
+        await extractor.extract_invoice(b"image-bytes")
 
 
 @pytest.mark.anyio
@@ -350,7 +349,7 @@ async def test_frontier_reraises_connectivity_errors_for_arq_retry():
     extractor = _frontier(fake_client)
 
     with pytest.raises(anthropic.APIConnectionError):
-        await extractor.extract_invoice("fake.png")
+        await extractor.extract_invoice(b"image-bytes")
 
 
 @pytest.mark.anyio
@@ -359,7 +358,7 @@ async def test_frontier_appends_extra_context_to_prompt():
     client = _fake_frontier_client(invoice)
     extractor = _frontier(client)
 
-    await extractor.extract_invoice("fake.png", "issues: grand total mismatch")
+    await extractor.extract_invoice(b"image-bytes", "issues: grand total mismatch")
 
     sent = client.with_structured_output.return_value.ainvoke.await_args.args[0][0]
     prompt = sent["content"][0]["text"]
@@ -403,7 +402,7 @@ async def test_specialist_reraises_unknown_errors(exc):
     extractor = _specialist(_fake_specialist_client_raising(exc))
 
     with pytest.raises(type(exc)):
-        await extractor.extract_invoice("fake.png")
+        await extractor.extract_invoice(b"image-bytes")
 
 
 @pytest.mark.anyio
@@ -413,7 +412,7 @@ async def test_specialist_rejected_request_becomes_a_logged_parse_error(caplog):
     extractor = _specialist(_fake_specialist_client_raising(exc))
 
     with caplog.at_level(logging.WARNING, logger=extractors.__name__):
-        result = await extractor.extract_invoice("fake.png")
+        result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.invoice is None
     assert result.parse_error.startswith("rejected_input:")
@@ -421,23 +420,16 @@ async def test_specialist_rejected_request_becomes_a_logged_parse_error(caplog):
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "exc",
-    [FileNotFoundError("gone.png"), UnidentifiedImageError("cannot identify")],
-    ids=["missing", "undecodable"],
-)
-async def test_specialist_unusable_image_becomes_a_logged_parse_error(
-    monkeypatch, caplog, exc
+async def test_specialist_undecodable_image_bytes_become_a_logged_parse_error(
+    monkeypatch, caplog
 ):
-    def _broken_image(path):
-        raise exc
-
-    monkeypatch.setattr(extractors, "load_image_b64", _broken_image)
+    # the real encoder, not the autouse fake: these bytes are not an image
+    monkeypatch.setattr(extractors, "encode_image_b64", images.encode_image_b64)
     client = _fake_specialist_client("{}")
     extractor = _specialist(client)
 
     with caplog.at_level(logging.WARNING, logger=extractors.__name__):
-        result = await extractor.extract_invoice("fake.png")
+        result = await extractor.extract_invoice(b"definitely not an image")
 
     assert result.parse_error.startswith("bad_input:")
     assert "Specialist failed before responding (bad_input)" in caplog.text
@@ -450,7 +442,7 @@ async def test_frontier_reraises_a_wrong_api_key():
     extractor = _frontier_raising(_status_error(anthropic, "AuthenticationError", 401))
 
     with pytest.raises(anthropic.AuthenticationError):
-        await extractor.extract_invoice("fake.png")
+        await extractor.extract_invoice(b"image-bytes")
 
 
 @pytest.mark.anyio
@@ -458,7 +450,7 @@ async def test_frontier_rejected_request_becomes_a_logged_parse_error(caplog):
     extractor = _frontier_raising(_status_error(anthropic, "BadRequestError", 400))
 
     with caplog.at_level(logging.WARNING, logger=extractors.__name__):
-        result = await extractor.extract_invoice("fake.png")
+        result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.invoice is None
     assert result.parse_error.startswith("rejected_input:")
@@ -469,7 +461,7 @@ async def test_frontier_rejected_request_becomes_a_logged_parse_error(caplog):
 async def test_frontier_requests_claude_structured_output_with_the_wire_schema():
     client = _fake_frontier_client(_invoice())
 
-    await _frontier(client).extract_invoice("fake.png")
+    await _frontier(client).extract_invoice(b"image-bytes")
 
     client.with_structured_output.assert_called_once_with(
         WireInvoice, method="json_schema", include_raw=True
@@ -496,7 +488,7 @@ async def test_frontier_unparseable_reply_becomes_a_parse_error_not_an_exception
     extractor = _frontier_replying(text)
 
     with caplog.at_level(logging.WARNING, logger=extractors.__name__):
-        result = await extractor.extract_invoice("fake.png")
+        result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.invoice is None
     assert result.parse_error.startswith("invalid_output:")
@@ -511,7 +503,7 @@ async def test_frontier_truncated_reply_logs_why_claude_stopped(caplog):
     extractor = _frontier_replying(truncated, stop_reason="max_tokens")
 
     with caplog.at_level(logging.WARNING, logger=extractors.__name__):
-        result = await extractor.extract_invoice("fake.png")
+        result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.parse_error.startswith("invalid_output:")
     assert result.raw_output == truncated
@@ -525,7 +517,7 @@ async def test_frontier_keeps_money_exact_from_string_amounts():
         ' "line_items": [{"description": "x", "line_total": "20.125"}]}'
     )
 
-    result = await _frontier_replying(text).extract_invoice("fake.png")
+    result = await _frontier_replying(text).extract_invoice(b"image-bytes")
 
     assert result.invoice.grand_total == Decimal("20.125")
     assert str(result.invoice.line_items[0].line_total) == "20.125"
@@ -539,7 +531,7 @@ async def test_specialist_keeps_raw_text_and_model_on_success():
     raw = _invoice().model_dump_json()
     extractor = _specialist(_fake_specialist_client(raw))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.raw_output == raw
     assert result.model_name == "test-model"
@@ -550,7 +542,7 @@ async def test_specialist_keeps_raw_text_when_parsing_fails():
     # the raw reply is the only evidence of what went wrong
     extractor = _specialist(_fake_specialist_client("not valid json"))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.invoice is None
     assert result.raw_output == "not valid json"
@@ -563,7 +555,7 @@ async def test_specialist_has_no_raw_output_when_no_reply_arrived():
         _fake_specialist_client_raising(_status_error(openai, "BadRequestError", 400))
     )
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.parse_error.startswith("rejected_input:")
     assert result.raw_output is None
@@ -575,7 +567,7 @@ async def test_frontier_raw_output_is_exactly_the_text_claude_returned():
     # content is a list of blocks: str(content) would store a Python repr instead
     text = _invoice(vendor=None).model_dump_json()
 
-    result = await _frontier_replying(text).extract_invoice("fake.png")
+    result = await _frontier_replying(text).extract_invoice(b"image-bytes")
 
     assert result.raw_output == text
     assert result.model_name == "test-model"
@@ -585,7 +577,7 @@ async def test_frontier_raw_output_is_exactly_the_text_claude_returned():
 async def test_frontier_has_no_raw_output_when_no_reply_arrived():
     extractor = _frontier_raising(_status_error(anthropic, "BadRequestError", 400))
 
-    result = await extractor.extract_invoice("fake.png")
+    result = await extractor.extract_invoice(b"image-bytes")
 
     assert result.raw_output is None
     assert result.model_name == "test-model"
@@ -597,4 +589,4 @@ async def test_frontier_connectivity_error_still_propagates_for_retry():
     exc = anthropic.APIConnectionError(request=_REQ)
 
     with pytest.raises(anthropic.APIConnectionError):
-        await _frontier_raising(exc).extract_invoice("fake.png")
+        await _frontier_raising(exc).extract_invoice(b"image-bytes")

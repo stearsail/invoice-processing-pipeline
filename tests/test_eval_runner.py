@@ -38,20 +38,30 @@ def _invoice(**overrides) -> Invoice:
     return Invoice(**defaults)
 
 
+def _image(directory: Path, name: str) -> Path:
+    # the file's bytes are its own name, so the fake predictor can tell documents apart
+    path = directory / name
+    path.write_bytes(name.encode())
+    return path
+
+
 class _FakePredictor:
     def __init__(self, responses: dict[str, ExtractionResult]):
         self._responses = responses
         self.calls: list[str] = []
 
-    async def extract_invoice(self, img_path: str) -> ExtractionResult:
-        self.calls.append(img_path)
-        return self._responses[img_path]
+    async def extract_invoice(self, img: bytes) -> ExtractionResult:
+        name = img.decode()
+        self.calls.append(name)
+        return self._responses[name]
 
 
 @pytest.mark.anyio
-async def test_evaluate_scores_successful_extractions():
+async def test_evaluate_scores_successful_extractions(tmp_path):
     gold = _invoice()
-    record = GoldRecord(source="fatura", gold=gold, image_path=Path("a.png"))
+    record = GoldRecord(
+        source="fatura", gold=gold, image_path=_image(tmp_path, "a.png")
+    )
     predictor = _FakePredictor(
         {
             "a.png": ExtractionResult(
@@ -70,8 +80,10 @@ async def test_evaluate_scores_successful_extractions():
 
 
 @pytest.mark.anyio
-async def test_evaluate_counts_parse_failures_without_scoring_fields():
-    record = GoldRecord(source="sroie", gold=_invoice(), image_path=Path("b.png"))
+async def test_evaluate_counts_parse_failures_without_scoring_fields(tmp_path):
+    record = GoldRecord(
+        source="sroie", gold=_invoice(), image_path=_image(tmp_path, "b.png")
+    )
     predictor = _FakePredictor(
         {
             "b.png": ExtractionResult(
@@ -92,10 +104,10 @@ async def test_evaluate_counts_parse_failures_without_scoring_fields():
 
 
 @pytest.mark.anyio
-async def test_evaluate_records_one_latency_sample_per_document():
+async def test_evaluate_records_one_latency_sample_per_document(tmp_path):
     gold = _invoice()
     records = [
-        GoldRecord(source="fatura", gold=gold, image_path=Path(f"{i}.png"))
+        GoldRecord(source="fatura", gold=gold, image_path=_image(tmp_path, f"{i}.png"))
         for i in range(3)
     ]
     predictor = _FakePredictor(
@@ -144,12 +156,16 @@ def test_print_report_flags_total_parse_failure_instead_of_fake_perfect_score(ca
 
 
 @pytest.mark.anyio
-async def test_print_report_includes_per_source_field_breakdown(capsys):
+async def test_print_report_includes_per_source_field_breakdown(capsys, tmp_path):
     fatura_invoice = _invoice(document_type="invoice")
     sroie_invoice = _invoice(document_type="receipt")
     records = [
-        GoldRecord(source="fatura", gold=fatura_invoice, image_path=Path("a.png")),
-        GoldRecord(source="sroie", gold=sroie_invoice, image_path=Path("b.png")),
+        GoldRecord(
+            source="fatura", gold=fatura_invoice, image_path=_image(tmp_path, "a.png")
+        ),
+        GoldRecord(
+            source="sroie", gold=sroie_invoice, image_path=_image(tmp_path, "b.png")
+        ),
     ]
     predictor = _FakePredictor(
         {
@@ -176,12 +192,18 @@ async def test_print_report_includes_per_source_field_breakdown(capsys):
 
 
 @pytest.mark.anyio
-async def test_print_report_adds_trained_fields_diagnostic_for_sroie_only(capsys):
+async def test_print_report_adds_trained_fields_diagnostic_for_sroie_only(
+    capsys, tmp_path
+):
     fatura_invoice = _invoice(document_type="invoice")
     sroie_invoice = _invoice(document_type="receipt")
     records = [
-        GoldRecord(source="fatura", gold=fatura_invoice, image_path=Path("a.png")),
-        GoldRecord(source="sroie", gold=sroie_invoice, image_path=Path("b.png")),
+        GoldRecord(
+            source="fatura", gold=fatura_invoice, image_path=_image(tmp_path, "a.png")
+        ),
+        GoldRecord(
+            source="sroie", gold=sroie_invoice, image_path=_image(tmp_path, "b.png")
+        ),
     ]
     predictor = _FakePredictor(
         {
@@ -279,3 +301,32 @@ def test_load_golden_set_parses_jsonl(tmp_path):
     assert records[0].source == "fatura"
     assert records[0].gold.currency == "USD"
     assert str(records[0].image_path).endswith("FATURA/images/train/1.png")
+
+
+@pytest.mark.anyio
+async def test_evaluate_sends_the_gold_images_bytes_to_the_predictor(tmp_path):
+    record = GoldRecord(
+        source="fatura", gold=_invoice(), image_path=_image(tmp_path, "a.png")
+    )
+    predictor = _FakePredictor(
+        {
+            "a.png": ExtractionResult(
+                invoice=None, parse_error="x", model_name="m", raw_output=None
+            )
+        }
+    )
+
+    await evaluate(predictor, [record])
+
+    assert predictor.calls == ["a.png"]
+
+
+@pytest.mark.anyio
+async def test_evaluate_stops_on_a_missing_gold_image(tmp_path):
+    # a broken golden set must fail loudly, not be scored as a model parse failure
+    record = GoldRecord(
+        source="fatura", gold=_invoice(), image_path=tmp_path / "gone.png"
+    )
+
+    with pytest.raises(FileNotFoundError):
+        await evaluate(_FakePredictor({}), [record])

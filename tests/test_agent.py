@@ -51,9 +51,9 @@ class _FakeExtractor:
         self.calls = []
 
     async def extract_invoice(
-        self, img_path: str, extra_context: str | None = None
+        self, img: bytes, extra_context: str | None = None
     ) -> ExtractionResult:
-        self.calls.append({"img_path": img_path, "extra_context": extra_context})
+        self.calls.append({"img": img, "extra_context": extra_context})
         return self.result
 
 
@@ -80,7 +80,7 @@ def _build(specialist_result=None, frontier_result=None):
 
 def _initial_state(**overrides):
     # mirrors run_extraction's input; the run_extraction tests below catch drift
-    state = {"job_id": 1, "image": "fake.png", "extractions": [], "selected": None}
+    state = {"job_id": 1, "image": b"image-bytes", "extractions": [], "selected": None}
     state.update(overrides)
     return state
 
@@ -594,7 +594,7 @@ async def test_run_extraction_routing_and_final_extraction(
     graph, _, frontier = _build(specialist_result, frontier_result)
     monkeypatch.setattr(runner, "graph", graph.with_config(_LOOP_GUARD))
 
-    result = await runner.run_extraction(job_id=1, img_path="fake.png")
+    result = await runner.run_extraction(job_id=1, img=b"image-bytes")
 
     assert len(frontier.calls) == frontier_calls
     final = _final(_rows(persisted))
@@ -618,7 +618,7 @@ def _status_error(sdk, cls_name: str, code: int):
 
 
 def _real_specialist_raising(monkeypatch, exc) -> SpecialistExtractor:
-    monkeypatch.setattr(extractors, "load_image_b64", lambda p: ("b64", "image/png"))
+    monkeypatch.setattr(extractors, "encode_image_b64", lambda d: ("b64", "image/png"))
     specialist = SpecialistExtractor("http://vllm.test/v1", "key", "m", timeout=5)
     client = MagicMock()
     client.chat.completions.create = AsyncMock(side_effect=exc)
@@ -627,7 +627,7 @@ def _real_specialist_raising(monkeypatch, exc) -> SpecialistExtractor:
 
 
 def _real_frontier_raising(monkeypatch, exc) -> FrontierExtractor:
-    monkeypatch.setattr(extractors, "load_image_b64", lambda p: ("b64", "image/png"))
+    monkeypatch.setattr(extractors, "encode_image_b64", lambda d: ("b64", "image/png"))
     frontier = FrontierExtractor("test-model", timeout=5)
     structured = MagicMock()
     structured.ainvoke = AsyncMock(side_effect=exc)
