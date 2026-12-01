@@ -9,9 +9,8 @@ from PIL import Image, UnidentifiedImageError
 from invoice_pipeline.queue.jobs import arq_job_id
 from invoice_pipeline.queue.pool import get_redis_pool
 import uuid
-from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import RedirectResponse
 from sqlmodel.ext.asyncio.session import AsyncSession
 from invoice_pipeline.api.schema.responses import (
     JobCreation,
@@ -21,9 +20,9 @@ from invoice_pipeline.api.schema.responses import (
 )
 from invoice_pipeline.db.engine import get_async_session
 from invoice_pipeline.db.operations import create_job, query_job
-from invoice_pipeline.config import UPLOADS_DIR
-from invoice_pipeline.storage.client import get_s3_client
-from invoice_pipeline.storage.operations import save_upload_s3
+from invoice_pipeline.storage.client import get_s3_client, get_s3_signer
+from types_aiobotocore_s3 import S3Client
+from invoice_pipeline.storage.operations import create_presigned_url, save_upload_s3
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/extraction", tags=["extraction"])
@@ -128,7 +127,7 @@ def _build_file_key(fmt: str) -> str:
 @router.post("/upload_image")
 async def upload(
     files: list[UploadFile],
-    s3_client=Depends(get_s3_client),
+    s3_client: S3Client = Depends(get_s3_client),
     session: AsyncSession = Depends(get_async_session),
     pool: ArqRedis = Depends(get_redis_pool),
 ) -> UploadResponse:
@@ -167,13 +166,13 @@ async def get_extraction_job(
 
 @router.get("/image/{job_id}")
 async def get_job_image(
-    job_id: int, session: AsyncSession = Depends(get_async_session)
-) -> FileResponse:
+    job_id: int,
+    session: AsyncSession = Depends(get_async_session),
+    s3_signer: S3Client = Depends(get_s3_signer),
+) -> RedirectResponse:
     job = await query_job(session, job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
     key = job.file_key
-    file_path = UPLOADS_DIR / key
-    if not Path.exists(file_path):
-        raise HTTPException(status_code=404, detail="Image does not exist")
-    return FileResponse(file_path)
+    url = await create_presigned_url(s3_signer, key)
+    return RedirectResponse(url, status_code=307)
