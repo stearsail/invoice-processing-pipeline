@@ -6,10 +6,6 @@ PROJECT_ROOT = (
     Path(__file__).resolve().parents[2]
 )  # src/invoice_pipeline/ -> src/ -> repo root
 
-# LOCAL STORAGE FOR PROJECT SCOPE, NO S3/R2
-UPLOADS_DIR = PROJECT_ROOT / "data" / "uploads"
-UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
-
 load_dotenv(PROJECT_ROOT / ".env")
 VLLM_BASE_URL = os.environ.get("VLLM_BASE_URL")
 VLLM_API_KEY = os.environ.get("VLLM_API_KEY")
@@ -31,6 +27,17 @@ REDIS_PORT = os.environ.get("REDIS_PORT")
 
 HEALTH_CHECK_TIMEOUT_S = 2
 WORKER_HEALTH_CHECK_INTERVAL_S = 10
+
 S3_ENDPOINT_URL = os.environ.get("S3_ENDPOINT_URL")
 S3_PUBLIC_ENDPOINT_URL = os.environ.get("S3_PUBLIC_ENDPOINT_URL")
-S3_BUCKET = os.environ.get("S3_BUCKET")
+
+
+# a function, not a constant: importing config must not fail where no bucket is configured (tests, CI)
+def get_s3_bucket() -> str:
+    bucket = os.environ.get("S3_BUCKET")
+    if not bucket:
+        raise RuntimeError("S3_BUCKET is not set: add it to .env")
+    return bucket
+
+
+IMAGE_URL_EXPIRES_S = 600

@@ -7,6 +7,7 @@ from arq.connections import RedisSettings
 from arq.jobs import Job as ArqJob, JobStatus
 from sqlalchemy.exc import OperationalError
 from invoice_pipeline.storage.client import build_s3_client
+from types_aiobotocore_s3 import S3Client
 from invoice_pipeline.storage.operations import get_upload_s3
 from invoice_pipeline.workflow.error_categories import categorize_error
 from invoice_pipeline import config
@@ -52,7 +53,9 @@ def _describe_error(exc: BaseException) -> str:
     return f"{name}: {message}" if message else name
 
 
-async def _run_extraction_job(s3_client, job_id: int, key: str) -> ExtractionResult:
+async def _run_extraction_job(
+    s3_client: S3Client, job_id: int, key: str
+) -> ExtractionResult:
     img = await get_upload_s3(s3_client=s3_client, key=key)
     return await run_extraction(job_id=job_id, img=img)
 
@@ -138,6 +141,7 @@ async def reap_orphaned_jobs(ctx) -> int:
 
 
 async def startup(ctx):
+    config.get_s3_bucket()  # fail at boot, not at the first job
     stack = AsyncExitStack()
     session = aioboto3.Session()
     s3_client = await stack.enter_async_context(

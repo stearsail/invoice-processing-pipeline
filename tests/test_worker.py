@@ -7,6 +7,7 @@ import httpx
 import openai
 import pytest
 from arq import Retry
+from botocore.exceptions import ClientError, EndpointConnectionError, ReadTimeoutError
 from arq.jobs import JobStatus
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -48,16 +49,50 @@ async def _make_job(in_memory_session_factory, file_key: str = "a1b2c3d4.png"):
         return await create_job(session, file_key=file_key)
 
 
+# stands in for the client startup() puts in the worker-wide ctx
+_S3 = object()
+
+
+def _job_ctx(job_try: int) -> dict:
+    # arq gives each job a copy of the worker ctx plus per-job values like job_try
+    return {"s3_client": _S3, "job_try": job_try}
+
+
+@pytest.fixture(autouse=True)
+def stored_image(monkeypatch):
+    # the job's image as the bucket returns it; tests can swap the behaviour
+    download = AsyncMock(return_value=b"image-bytes")
+    monkeypatch.setattr(worker, "get_upload_s3", download)
+    return download
+
+
 @pytest.mark.anyio
-async def test_run_extraction_job_resolves_file_key_against_uploads_dir(monkeypatch):
+async def test_run_extraction_job_downloads_the_key_and_extracts_its_bytes(
+    monkeypatch, stored_image
+):
     fake_run = AsyncMock(return_value=ExtractionResult(status="complete"))
     monkeypatch.setattr(worker, "run_extraction", fake_run)
 
-    await worker._run_extraction_job(1, "a1b2c3d4.png")
+    await worker._run_extraction_job(_S3, 7, "uploads/a1b2.png")
 
-    img_path = fake_run.await_args.kwargs["img_path"]
-    assert img_path.endswith("a1b2c3d4.png")
-    assert str(worker.UPLOADS_DIR) in img_path
+    stored_image.assert_awaited_once_with(s3_client=_S3, key="uploads/a1b2.png")
+    fake_run.assert_awaited_once_with(job_id=7, img=b"image-bytes")
+
+
+@pytest.mark.anyio
+async def test_process_job_reads_the_jobs_file_key_with_the_worker_client(
+    in_memory_session_factory, monkeypatch, stored_image
+):
+    job = await _make_job(in_memory_session_factory, file_key="uploads/x.png")
+    monkeypatch.setattr(
+        worker,
+        "run_extraction",
+        AsyncMock(return_value=ExtractionResult(status="complete")),
+    )
+
+    await worker.process_job(_job_ctx(1), job.id, job.file_key)
+
+    stored_image.assert_awaited_once_with(s3_client=_S3, key="uploads/x.png")
 
 
 @pytest.mark.anyio
@@ -71,7 +106,7 @@ async def test_process_job_marks_complete_on_success(
         AsyncMock(return_value=ExtractionResult(status="complete")),
     )
 
-    await worker.process_job({"job_try": 1}, job.id, job.file_key)
+    await worker.process_job(_job_ctx(1), job.id, job.file_key)
 
     async with in_memory_session_factory() as session:
         updated = await query_job(session, job.id)
@@ -96,7 +131,7 @@ async def test_process_job_marks_extraction_failed_when_no_invoice_extracted(
         ),
     )
 
-    await worker.process_job({"job_try": 1}, job.id, job.file_key)
+    await worker.process_job(_job_ctx(1), job.id, job.file_key)
 
     async with in_memory_session_factory() as session:
         updated = await query_job(session, job.id)
@@ -112,6 +147,17 @@ _RETRYABLE = {
     "frontier_unreachable": anthropic.APIConnectionError(request=_REQUEST),
     "deadline": TimeoutError(),
     "db_down": OperationalError("SELECT 1", {}, Exception("connection refused")),
+}
+
+# storage failures happen in the download, before any model is called
+_STORAGE_RETRYABLE = {
+    "storage_unreachable": EndpointConnectionError(endpoint_url="http://rustfs:9000"),
+    "storage_read_timeout": ReadTimeoutError(endpoint_url="http://rustfs:9000"),
+}
+_STORAGE_NOT_RETRYABLE = {
+    "object_missing": ClientError(
+        {"Error": {"Code": "NoSuchKey", "Message": "gone"}}, "GetObject"
+    ),
 }
 
 _NOT_RETRYABLE = {
@@ -138,7 +184,7 @@ async def test_process_job_retries_transient_failures_while_tries_remain(
     _failing_extraction(monkeypatch, exc)
 
     with pytest.raises(Retry):
-        await worker.process_job({"job_try": 1}, job.id, job.file_key)
+        await worker.process_job(_job_ctx(1), job.id, job.file_key)
 
     async with in_memory_session_factory() as session:
         updated = await query_job(session, job.id)
@@ -157,7 +203,7 @@ async def test_process_job_fails_fast_on_non_transient_errors(
 
     # first try, tries remain: must not retry
     with caplog.at_level(logging.ERROR, logger=worker.__name__):
-        await worker.process_job({"job_try": 1}, job.id, job.file_key)
+        await worker.process_job(_job_ctx(1), job.id, job.file_key)
 
     async with in_memory_session_factory() as session:
         updated = await query_job(session, job.id)
@@ -175,7 +221,7 @@ async def test_process_job_marks_error_when_tries_are_exhausted(
     _failing_extraction(monkeypatch, _RETRYABLE["specialist_unreachable"])
     last_try = worker.WorkerSettings.max_tries
 
-    await worker.process_job({"job_try": last_try}, job.id, job.file_key)
+    await worker.process_job(_job_ctx(last_try), job.id, job.file_key)
 
     async with in_memory_session_factory() as session:
         updated = await query_job(session, job.id)
@@ -196,7 +242,7 @@ async def test_process_job_still_retries_when_the_retrying_write_hits_a_dead_db(
 
     with caplog.at_level(logging.ERROR, logger=worker.__name__):
         with pytest.raises(Retry):
-            await worker.process_job({"job_try": 1}, job.id, job.file_key)
+            await worker.process_job(_job_ctx(1), job.id, job.file_key)
 
     assert f"Could not record retrying status for job {job.id}" in caplog.text
 
@@ -211,7 +257,7 @@ async def test_process_job_does_not_swallow_a_non_db_error_from_the_retrying_wri
     monkeypatch.setattr(worker, "update_job", AsyncMock(side_effect=TypeError("bug")))
 
     with pytest.raises(TypeError):
-        await worker.process_job({"job_try": 1}, job.id, job.file_key)
+        await worker.process_job(_job_ctx(1), job.id, job.file_key)
 
 
 def _fake_arq(monkeypatch, statuses: dict[str, JobStatus], on_status=None):
@@ -421,7 +467,7 @@ async def test_process_job_deadline_marks_retrying_with_a_non_blank_error(
     monkeypatch.setattr(worker, "EXTRACTION_DEADLINE_S", 0.05)
 
     with pytest.raises(Retry):
-        await worker.process_job({"job_try": 1}, job.id, job.file_key)
+        await worker.process_job(_job_ctx(1), job.id, job.file_key)
 
     async with in_memory_session_factory() as session:
         updated = await query_job(session, job.id)
@@ -438,7 +484,7 @@ async def test_process_job_deadline_on_last_try_marks_error(
     monkeypatch.setattr(worker, "EXTRACTION_DEADLINE_S", 0.05)
 
     await worker.process_job(
-        {"job_try": worker.WorkerSettings.max_tries}, job.id, job.file_key
+        _job_ctx(worker.WorkerSettings.max_tries), job.id, job.file_key
     )
 
     async with in_memory_session_factory() as session:
@@ -499,7 +545,7 @@ async def test_rerun_of_an_extracted_job_completes_without_extracting_again(
     fake_run = AsyncMock()
     monkeypatch.setattr(worker, "run_extraction", fake_run)
 
-    await worker.process_job({"job_try": 2}, job.id, job.file_key)
+    await worker.process_job(_job_ctx(2), job.id, job.file_key)
 
     async with in_memory_session_factory() as session:
         updated = await query_job(session, job.id)
@@ -520,7 +566,7 @@ async def test_rerun_of_a_total_failure_restores_extraction_failed_with_its_erro
     fake_run = AsyncMock()
     monkeypatch.setattr(worker, "run_extraction", fake_run)
 
-    await worker.process_job({"job_try": 2}, job.id, job.file_key)
+    await worker.process_job(_job_ctx(2), job.id, job.file_key)
 
     async with in_memory_session_factory() as session:
         updated = await query_job(session, job.id)
@@ -539,7 +585,7 @@ async def test_job_without_extractions_still_runs_extraction(
     fake_run = AsyncMock(return_value=ExtractionResult(status="complete"))
     monkeypatch.setattr(worker, "run_extraction", fake_run)
 
-    await worker.process_job({"job_try": 1}, job.id, job.file_key)
+    await worker.process_job(_job_ctx(1), job.id, job.file_key)
 
     fake_run.assert_awaited_once()
 
@@ -554,7 +600,7 @@ async def test_another_jobs_extractions_do_not_skip_this_job(
     fake_run = AsyncMock(return_value=ExtractionResult(status="complete"))
     monkeypatch.setattr(worker, "run_extraction", fake_run)
 
-    await worker.process_job({"job_try": 1}, job.id, job.file_key)
+    await worker.process_job(_job_ctx(1), job.id, job.file_key)
 
     fake_run.assert_awaited_once()
 
@@ -573,7 +619,7 @@ async def test_lost_status_write_recovers_through_reap_and_retry_without_a_secon
         await retry_job(job_id=job.id, session=session, pool=AsyncMock())
     fake_run = AsyncMock()
     monkeypatch.setattr(worker, "run_extraction", fake_run)
-    await worker.process_job({"job_try": 1}, job.id, job.file_key)
+    await worker.process_job(_job_ctx(1), job.id, job.file_key)
 
     async with in_memory_session_factory() as session:
         updated = await query_job(session, job.id)
@@ -581,3 +627,101 @@ async def test_lost_status_write_recovers_through_reap_and_retry_without_a_secon
     assert updated.status == "complete"
     assert updated.error is None
     assert await _extraction_count(in_memory_session_factory, job.id) == 2
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "exc", _STORAGE_RETRYABLE.values(), ids=_STORAGE_RETRYABLE.keys()
+)
+async def test_process_job_retries_when_storage_is_briefly_unreachable(
+    in_memory_session_factory, monkeypatch, stored_image, exc
+):
+    job = await _make_job(in_memory_session_factory)
+    stored_image.side_effect = exc
+    fake_run = AsyncMock()
+    monkeypatch.setattr(worker, "run_extraction", fake_run)
+
+    with pytest.raises(Retry):
+        await worker.process_job(_job_ctx(1), job.id, job.file_key)
+
+    fake_run.assert_not_awaited()
+    async with in_memory_session_factory() as session:
+        updated = await query_job(session, job.id)
+    assert updated.status == "retrying"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "exc", _STORAGE_NOT_RETRYABLE.values(), ids=_STORAGE_NOT_RETRYABLE.keys()
+)
+async def test_process_job_fails_fast_when_the_image_object_is_missing(
+    in_memory_session_factory, monkeypatch, stored_image, exc
+):
+    # retrying can't bring a missing object back: fail visibly on the first try
+    job = await _make_job(in_memory_session_factory)
+    stored_image.side_effect = exc
+    monkeypatch.setattr(worker, "run_extraction", AsyncMock())
+
+    await worker.process_job(_job_ctx(1), job.id, job.file_key)
+
+    async with in_memory_session_factory() as session:
+        updated = await query_job(session, job.id)
+    assert updated.status == "error"
+    assert "NoSuchKey" in updated.error
+
+
+class _FakeClientContext:
+    # what build_s3_client returns: entering it yields the client, exiting closes it
+    def __init__(self):
+        self.client = object()
+        self.closed = False
+
+    async def __aenter__(self):
+        return self.client
+
+    async def __aexit__(self, *exc):
+        self.closed = True
+
+
+@pytest.mark.anyio
+async def test_startup_opens_one_client_and_shutdown_closes_it(monkeypatch):
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    # distinct values, or a mix-up between the two endpoints would go unnoticed
+    monkeypatch.setattr(config, "S3_ENDPOINT_URL", "http://rustfs:9000")
+    monkeypatch.setattr(config, "S3_PUBLIC_ENDPOINT_URL", "http://localhost:9000")
+    contexts, endpoints = [], []
+
+    def _build(session, *, endpoint_url):
+        endpoints.append(endpoint_url)
+        contexts.append(_FakeClientContext())
+        return contexts[-1]
+
+    monkeypatch.setattr(worker, "build_s3_client", _build)
+    ctx = {}
+
+    await worker.startup(ctx)
+
+    assert ctx["s3_client"] is contexts[0].client
+    # the worker talks to storage from inside the network, never via the public URL
+    assert endpoints == ["http://rustfs:9000"]
+    assert contexts[0].closed is False
+
+    await worker.shutdown(ctx)
+
+    assert contexts[0].closed is True
+
+
+@pytest.mark.anyio
+async def test_startup_refuses_to_boot_without_a_bucket(monkeypatch):
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    monkeypatch.setattr(worker, "build_s3_client", lambda *a, **k: _FakeClientContext())
+
+    with pytest.raises(RuntimeError, match="S3_BUCKET"):
+        await worker.startup({})
+
+
+def test_worker_settings_register_the_lifecycle_hooks_not_as_jobs():
+    # hooks listed in `functions` would never run at startup
+    assert worker.WorkerSettings.on_startup is worker.startup
+    assert worker.WorkerSettings.on_shutdown is worker.shutdown
+    assert worker.WorkerSettings.functions == [worker.process_job]

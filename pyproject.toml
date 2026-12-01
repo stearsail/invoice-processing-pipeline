@@ -23,6 +23,7 @@ dependencies = [
     "python-dotenv>=1.2.2",
     "sqlalchemy>=2.0.51",
     "sqlmodel>=0.0.39",
+    "types-aiobotocore[s3]>=2.25,<2.26",
 ]
 
 [project.scripts]

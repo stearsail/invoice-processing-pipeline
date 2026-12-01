@@ -8,7 +8,11 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.exc import OperationalError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis.exceptions import ConnectionError as RedisConnectionError
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import (
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 from invoice_pipeline import config
 from invoice_pipeline.api.routers.health import router as health_router
 from invoice_pipeline.api.routers.extraction import router as extraction_router
@@ -26,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    config.get_s3_bucket()  # fail at boot, not at the first upload
     async with AsyncExitStack() as stack:
         session = aioboto3.Session()
         app.state.s3 = await stack.enter_async_context(
@@ -65,6 +70,8 @@ _OUTAGE_MESSAGES = {
     RedisTimeoutError: "Queue is unavailable",
     RedisConnectionError: "Queue is unavailable",
     EndpointConnectionError: "Storage is unavailable",
+    ConnectTimeoutError: "Storage is unavailable",
+    ReadTimeoutError: "Storage is unavailable",
 }
 
 

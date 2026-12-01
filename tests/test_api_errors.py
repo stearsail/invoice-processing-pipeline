@@ -2,6 +2,12 @@ import logging
 
 import pytest
 from fastapi.testclient import TestClient
+from botocore.exceptions import (
+    ClientError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
+)
 from redis.exceptions import BusyLoadingError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
@@ -11,6 +17,7 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from invoice_pipeline.api.main import app
 from invoice_pipeline.db.engine import get_async_session
 from invoice_pipeline.queue.pool import get_redis_pool
+from invoice_pipeline.storage.client import get_s3_client
 
 _ORIGIN = "http://localhost:5173"
 
@@ -70,6 +77,47 @@ def test_queue_outage_returns_503_with_cors(client, exc):
     assert r.status_code == 503
     assert r.json() == {"detail": "Queue is unavailable"}
     assert r.headers["access-control-allow-origin"] == _ORIGIN
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        EndpointConnectionError(endpoint_url="http://rustfs:9000"),
+        ConnectTimeoutError(endpoint_url="http://rustfs:9000"),
+        ReadTimeoutError(endpoint_url="http://rustfs:9000"),
+    ],
+    ids=["storage_down", "storage_connect_timeout", "storage_read_timeout"],
+)
+def test_storage_outage_returns_503_with_cors(client, exc):
+    app.dependency_overrides[get_async_session] = _no_session
+    app.dependency_overrides[get_redis_pool] = lambda: None
+    _raise_from(get_s3_client, exc)
+
+    r = client.post(
+        "/extraction/upload_image",
+        files={"files": ("a.png", b"png", "image/png")},
+        headers={"Origin": _ORIGIN},
+    )
+
+    assert r.status_code == 503
+    assert r.json() == {"detail": "Storage is unavailable"}
+    assert r.headers["access-control-allow-origin"] == _ORIGIN
+
+
+def test_storage_misconfiguration_is_not_disguised_as_an_outage(client):
+    # wrong keys / missing bucket must stay a loud 500, not a "try again later" 503
+    app.dependency_overrides[get_async_session] = _no_session
+    app.dependency_overrides[get_redis_pool] = lambda: None
+    _raise_from(
+        get_s3_client,
+        ClientError({"Error": {"Code": "AccessDenied", "Message": "no"}}, "PutObject"),
+    )
+
+    r = client.post(
+        "/extraction/upload_image", files={"files": ("a.png", b"png", "image/png")}
+    )
+
+    assert r.status_code == 500
 
 
 def test_outage_logs_one_warning_line_with_request_and_cause(client, caplog):

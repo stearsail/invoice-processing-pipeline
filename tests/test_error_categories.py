@@ -4,6 +4,7 @@ import anthropic
 import httpx
 import openai
 import pytest
+import botocore.exceptions
 from PIL import UnidentifiedImageError
 from pydantic import ValidationError
 from sqlalchemy.exc import OperationalError
@@ -18,6 +19,12 @@ _REQUEST = httpx.Request("POST", "http://api.test/v1")
 def _status(sdk, cls_name: str, code: int):
     cls = getattr(sdk, cls_name)
     return cls(cls_name, response=httpx.Response(code, request=_REQUEST), body=None)
+
+
+def _s3_client_error(code: str) -> botocore.exceptions.ClientError:
+    return botocore.exceptions.ClientError(
+        {"Error": {"Code": code, "Message": code}}, "GetObject"
+    )
 
 
 def _validation_error() -> ValidationError:
@@ -42,6 +49,21 @@ _CASES = [
     ("deadline", TimeoutError(), "connectivity"),
     ("db_down", OperationalError("SELECT 1", {}, Exception("down")), "connectivity"),
     ("db_pool_exhausted", PoolTimeoutError("QueuePool limit reached"), "connectivity"),
+    (
+        "storage_unreachable",
+        botocore.exceptions.EndpointConnectionError(endpoint_url="http://rustfs:9000"),
+        "connectivity",
+    ),
+    (
+        "storage_connect_timeout",
+        botocore.exceptions.ConnectTimeoutError(endpoint_url="http://rustfs:9000"),
+        "connectivity",
+    ),
+    (
+        "storage_read_timeout",
+        botocore.exceptions.ReadTimeoutError(endpoint_url="http://rustfs:9000"),
+        "connectivity",
+    ),
     # this document can't be read by this model: fall back / review
     ("missing_image", FileNotFoundError("gone.png"), "bad_input"),
     ("undecodable_image", UnidentifiedImageError("cannot identify"), "bad_input"),
@@ -56,6 +78,9 @@ _CASES = [
     ("openai_404_wrong_model", _status(openai, "NotFoundError", 404), "unknown"),
     ("bug_type", TypeError("bad call"), "unknown"),
     ("bug_key", KeyError("missing"), "unknown"),
+    # a missing object won't appear on retry: fail fast and visibly
+    ("storage_missing_object", _s3_client_error("NoSuchKey"), "unknown"),
+    ("storage_access_denied", _s3_client_error("AccessDenied"), "unknown"),
 ]
 
 
