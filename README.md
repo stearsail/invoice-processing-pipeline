@@ -1,8 +1,8 @@
 # Invoice Processing Pipeline
 
-An end-to-end system that extracts structured data from invoices and receipts, validates it, and writes it to a reviewable ledger. A **fine-tuned small vision-language model** does the extraction cheaply; a **frontier model** is used only as a fallback when the specialist's output is malformed or fails validation. Processing is asynchronous and durable — jobs run on a Redis-backed task queue with automatic retries for transient failures — and every result, clean or not, requires a human verification before being considered final.
+An end-to-end system that extracts structured data from invoices and receipts, validates it, and has a reviewer approve it into a ledger. A **fine-tuned small vision-language model** does the extraction cheaply; a **frontier model** is used only as a fallback when the specialist's output can't be parsed into a valid invoice. Processing is asynchronous and durable — jobs run on a Redis-backed task queue with automatic retries for transient failures — and every result, clean or not, requires a human verification before being considered final.
 
-Every routing decision — retry, fallback, when to stop — is plain code checking state. The LLMs are only ever invoked to do one thing, extract structured JSON from an image, at fixed points in a [LangGraph](https://langchain-ai.github.io/langgraph/) state machine.
+Every routing decision is plain code checking state. The LLMs are only ever invoked to do one thing, extract structured JSON from an image, at fixed points in a [LangGraph](https://langchain-ai.github.io/langgraph/) state machine.
 
 This is a personal project built to practice taking an LLM system all the way from *fine-tuning a model* to *running it as a service* — dataset preparation, training, serving, workflow orchestration, a task queue, a persistent ledger, an API, and a UI.
 
@@ -10,44 +10,45 @@ On a 124-document human-verified holdout, the fine-tuned 4B specialist reaches *
 
 ## What it does
 
-1. A user uploads an invoice/receipt image through the web UI (PNG or JPEG).
-2. The backend saves the file, creates a `Job` record, and enqueues an extraction task on a Redis-backed queue ([Arq](https://arq-docs.helpmanual.io/)). A separate worker process picks it up.
+1. A user uploads up to 50 invoice/receipt images at once through the web UI (PNG or JPEG).
+2. The backend stores each image in an S3 bucket, creates all the `Job` records in one transaction, and enqueues an extraction task per job on a Redis-backed queue ([Arq](https://arq-docs.helpmanual.io/)). A separate worker process picks them up.
 3. A **fine-tuned Qwen3-VL** model (served via vLLM) extracts the invoice as structured JSON.
-4. The output is validated against a Pydantic schema and **reconciled** — line items are summed against the subtotal, the grand total is recomputed from its components, and the invoice number is checked against the existing ledger for duplicates.
-5. If the specialist's output is malformed or fails reconciliation, the workflow makes **one automatic retry with the frontier model** (Claude Haiku 4.5), re-prompting it with the specific issues found.
-6. The result is written to the Postgres ledger. **Every entry requires a human verification** — reconciliation issues are surfaced to prioritize what a reviewer checks first, they don't gate whether a human ever sees it. Internal arithmetic consistency isn't proof the content is correct.
-7. Failures are classified as retryable or permanent ([`workflow/error_categories.py`](src/invoice_pipeline/workflow/error_categories.py)): a transiently unreachable model endpoint is retried automatically with backoff; a malformed request or bad output is not, since retrying it would fail identically. Jobs that exhaust retries land in a small dead-letter view where they can be manually re-queued or deleted.
+4. If that output can't be parsed into a valid invoice, a **frontier model** (Claude Haiku 4.5) extracts the document instead. This is the only time the frontier is called, and it is called at most once per run.
+5. The result is **reconciled**: line items are summed against the subtotal, the grand total is recomputed from its components, and the invoice number is checked for duplicates, both in the ledger and among jobs still waiting for review. Anything that doesn't match is attached to the extraction as an issue for the reviewer. It never triggers another model call.
+6. Every extraction attempt is saved, and the job joins the review queue. **Every invoice requires a human verification**: a ledger entry exists only once a reviewer approves it. Issues show a reviewer what to check first; they don't decide whether a human ever sees the invoice. Internal arithmetic consistency isn't proof the content is correct.
+7. Failures are classified as retryable or permanent ([`workflow/error_categories.py`](src/invoice_pipeline/workflow/error_categories.py)): a transiently unreachable model endpoint or bucket is retried automatically with backoff; a malformed request or bad output is not, since retrying it would fail identically. Jobs that exhaust retries land in a small dead-letter view where they can be manually re-queued or deleted.
 
-The design goal for model routing is cost: the cheap specialist handles the common case, and the expensive model is only invoked when something actually looks wrong. That's a separate concern from *review* — routing decides which model produces the draft; review decides whether it's trusted.
+The design goal for model routing is cost: the cheap specialist handles the common case, and the expensive model is only invoked when there would otherwise be no usable draft. That's a separate concern from *review*: routing decides which model produces the draft; review decides whether it's trusted.
 
 ## Architecture
 
-A React SPA uploads to a FastAPI backend, which saves the job and enqueues it on a Redis-backed task queue. A separate **Arq worker** process runs the extraction workflow and writes the outcome to Postgres — durable by design, so a backend restart mid-extraction doesn't lose in-flight work the way an in-process background task would.
+A React SPA uploads to a FastAPI backend, which stores the images in an S3 bucket, saves the jobs, and enqueues them on a Redis-backed task queue. A separate **Arq worker** process downloads each image, runs the extraction workflow, and writes the outcome to Postgres — durable by design, so a backend restart mid-extraction doesn't lose in-flight work the way an in-process background task would.
 
-![Runtime architecture: a browser-side React SPA and a human reviewer on the left, a self-hosted Docker Compose stack in the middle running FastAPI, Redis, Postgres and a pool of Arq workers, and managed model services on the right — a fine-tuned Qwen3-VL served by vLLM on a Modal GPU, plus a frontier-model fallback](docs/invoice-pipeline-dark.png)
+![Runtime architecture: a browser-side React SPA and a human reviewer on the left, a self-hosted Docker Compose stack in the middle running FastAPI, RustFS object storage, Redis, Postgres and a pool of Arq workers, and managed model services on the right — a fine-tuned Qwen3-VL served by vLLM on a Modal GPU, plus a frontier-model fallback](docs/invoice-pipeline-dark.png)
 
-Zones are deployment boundaries: everything in the middle is one `docker compose up`, and the two model endpoints on the right are the only infrastructure not run locally. The numbered edges carry the routing decision the project argues for — ① is unconditional, ② fires only when the specialist's output fails to parse or reconcile. The loop closes back where it started: the entry is written *pending review* no matter which model drafted it, and nothing is final until the reviewer confirms it through the same UI they uploaded from.
+Zones are deployment boundaries: everything in the middle is one `docker compose up`, and the two model endpoints on the right are the only infrastructure not run locally. The numbered edges carry the routing decision the project argues for — ① is unconditional, ② fires only when the specialist's output fails to parse. The loop closes back where it started: the extraction waits for review no matter which model drafted it, and nothing reaches the ledger until the reviewer approves it through the same UI they uploaded from.
 
 The interior of the worker box is a LangGraph state machine with conditional routing, generated directly from the compiled graph:
 
 ![Extraction workflow graph](docs/workflow-graph.png)
 
-A few of the edge labels are worth reading precisely:
+The graph has one decision, out of `specialist_extract`:
 
-- **`success` / `needs_fallback`** out of `specialist_extract` — routes on whether the specialist's raw output parsed into a valid `Invoice` at all, before reconciliation ever runs.
-- **`reconciled`** out of `validate_reconcile` — despite the name, this fires in two cases: a genuinely clean extraction, *or* one that still has issues but has already used its one frontier retry. Either way, there's nothing left to gain by trying again, so it proceeds to `ledger_write`. It is not a claim that the entry is correct — only that automated retries are exhausted.
-- **`retry_via_frontier`** — only reachable when the *specialist's* draft has issues and the frontier hasn't been tried yet; the one retry the system spends before asking a human.
-- **`total_failure`** — `invoice` came back `None` from both models; skips `ledger_write` entirely rather than persisting an empty or fabricated row. The job still surfaces in the review queue (`Job.status == "extraction_failed"`), and a reviewer fills it in from scratch.
+- **`success`**: the output parsed into a valid `Invoice`, so it goes straight to `validate_reconcile`.
+- **`needs_fallback`**: it didn't, so the frontier model extracts the document from scratch first.
+
+From there both paths are the same: reconcile, then save. If neither model produced a valid invoice, there is nothing to reconcile, but both failed attempts are still saved. The job is marked `extraction_failed` and stays in the review queue, where a reviewer fills it in by hand.
 
 | Node | Responsibility |
 |---|---|
-| `specialist_extract` | Call the fine-tuned model; on a parse failure, route to the frontier extractor |
-| `validate_reconcile` | Run schema, arithmetic, and duplicate checks |
-| `frontier_extract_fallback` | Re-extract with the frontier model when the specialist's output is unusable |
-| `frontier_review_fallback` | One retry with the reconciliation issues fed back as context |
-| `ledger_write` | Persist the entry — every entry, always flagged for human confirmation, regardless of which edge led here |
+| `specialist_extract` | Call the fine-tuned model |
+| `frontier_extract_fallback` | Extract with the frontier model when the specialist's output is unusable |
+| `validate_reconcile` | Run the arithmetic and duplicate checks, and attach what they find as issues |
+| `persist_extractions` | Save every attempt with its model, raw output, errors and issues, and mark the one the reviewer will see |
 
-Retryable failures (a model endpoint being briefly unreachable) never reach `ledger_write` at all — they propagate uncaught out of the extractor and out of the whole graph, straight to the worker's retry/backoff logic, so Arq can retry the identical call later. Everything else (bad input, malformed output) is caught inside the extractor and routed through the graph as a normal result.
+**Why a mismatch doesn't call the frontier.** A total that doesn't add up can mean the model misread the document, or that the document itself doesn't add up, and the check can't tell which. An earlier version retried on the frontier with the issues in the prompt. In a batch of FATURA invoices, whose printed totals often don't add up, 30 of the 31 totals it changed became exactly the number the check had computed. The mismatch disappeared, and the reviewer saw a clean invoice with the wrong total. Every invoice is reviewed anyway, so mismatches now go to the person who can compare them with the image.
+
+Retryable failures (a model endpoint being briefly unreachable) never reach `persist_extractions` at all — they propagate uncaught out of the extractor and out of the whole graph, straight to the worker's retry/backoff logic, so Arq can retry the identical call later. Everything else (bad input, malformed output) is caught inside the extractor and routed through the graph as a normal result.
 
 The code is layered so each concern has one owner:
 
@@ -58,10 +59,11 @@ The code is layered so each concern has one owner:
 | [`workflow/nodes.py`](src/invoice_pipeline/workflow/nodes.py) | Translating graph state to and from the extractors |
 | [`workflow/graph.py`](src/invoice_pipeline/workflow/graph.py) | Graph wiring; the single place dependencies are constructed |
 | [`workflow/runner.py`](src/invoice_pipeline/workflow/runner.py) | Running the graph and returning a public `ExtractionResult` |
-| [`workflow/images.py`](src/invoice_pipeline/workflow/images.py) | Loading and downscaling an image to base64 for either model |
-| [`queue/worker.py`](src/invoice_pipeline/queue/worker.py) | The Arq worker: runs the workflow per job, owns the retry/backoff and terminal-failure policy |
+| [`workflow/images.py`](src/invoice_pipeline/workflow/images.py) | Decoding and downscaling an image to base64 for either model |
+| [`storage/`](src/invoice_pipeline/storage/) | The S3 client and every bucket operation: save, read, delete, list, presigned URLs |
+| [`queue/worker.py`](src/invoice_pipeline/queue/worker.py) | The Arq worker: runs the workflow per job, owns the retry/backoff and terminal-failure policy, and the scheduled cleanups |
 | [`queue/pool.py`](src/invoice_pipeline/queue/pool.py) | The Redis connection pool the API enqueues jobs through |
-| [`config.py`](src/invoice_pipeline/config.py) | Model, queue, and upload-path settings |
+| [`config.py`](src/invoice_pipeline/config.py) | Model, queue, and storage settings |
 
 The graph's internal state never escapes the workflow package, so the HTTP layer stays purely about HTTP. Validation logic lives in [`reconciliation.py`](src/invoice_pipeline/util/reconciliation.py).
 
@@ -180,19 +182,21 @@ Extraction targets a strict Pydantic model ([`src/invoice_pipeline/schema.py`](s
 
 ## Backend
 
-- **FastAPI**, fully async, backed by **Redis** + **Arq** for durable job processing. Upload saves the file, creates a `Job` row, and enqueues an extraction task; a separate worker process consumes it, so a backend restart never orphans in-flight work.
-- **Postgres** ledger via **SQLModel**, with **Alembic** migrations ([`alembic/versions/`](alembic/versions/)). Two tables: `Job` (processing lifecycle — status, retry `attempts`, last error) and `LedgerEntry` (the extracted invoice + review state).
+- **FastAPI**, fully async, backed by **Redis** + **Arq** for durable job processing. An upload is all-or-nothing up to the commit: images are stored first, then every `Job` row is created in one transaction, then the tasks are enqueued. A separate worker process consumes them, so a backend restart doesn't lose in-flight work.
+- **S3 object storage** for images: [RustFS](https://rustfs.com/) in the compose stack, any S3-compatible service elsewhere. The API never serves image bytes; it redirects the browser to a short-lived presigned URL.
+- **Two scheduled jobs** in the worker: every five minutes, jobs that Redis no longer knows about are marked as errors so they can be retried; every night, images that no job points at are deleted. Both skip recent work that may still be in progress.
+- **Postgres** ledger via **SQLModel**, with **Alembic** migrations ([`alembic/versions/`](alembic/versions/)). Three tables: `Job` (processing lifecycle: status, retry `attempts`, last error), `Extraction` (one row per model attempt, so corrections never overwrite what the model produced) and `LedgerEntry` (the approved invoice, created on approval, recording whether the reviewer corrected it).
 - Routers for extraction ([upload / status / image](src/invoice_pipeline/api/routers/extraction.py)) and the ledger ([review queue / full ledger / pending / errored / edit / delete / retry](src/invoice_pipeline/api/routers/ledger.py)).
 - Retries are automatic for retryable failures, with backoff; a job that exhausts its retries is marked `error` and surfaced separately from the review queue (which is for entries with real invoice data to correct) — it can be manually re-queued via `POST /ledger/{job_id}/retry` or deleted.
 
 ## Frontend
 
-**React + Vite + Tailwind** SPA with five views: an upload page (with live panels for jobs still processing and jobs that failed permanently, each with retry/delete actions), a review queue (every unconfirmed entry), the full ledger (confirmed entries), a per-job detail view showing the original image alongside the extracted data, and an edit form for human correction. See [`frontend/`](frontend/).
+**React + Vite + Tailwind** SPA with five views: an upload page (with live panels for jobs still processing and jobs that failed permanently, each with retry/delete actions), a review queue (every extraction not yet approved), the full ledger (approved entries), a per-job detail view showing the original image alongside the extracted data, and an edit form for human correction. See [`frontend/`](frontend/).
 
 ## Running it
 
 ```bash
-# Backend + Postgres + Redis + worker + frontend
+# Backend + Postgres + Redis + RustFS + worker + frontend
 docker compose up
 
 # The stack does not run migrations itself. Build the schema once against the
@@ -200,7 +204,7 @@ docker compose up
 POSTGRES_HOST=localhost POSTGRES_PORT=5434 uv run alembic upgrade head
 ```
 
-Or locally, with Postgres and Redis already running:
+Or locally, with Postgres, Redis and an S3-compatible service already running and the bucket created:
 
 ```bash
 uv sync
@@ -218,6 +222,9 @@ Configuration is a `.env` file at the repo root:
 |---|---|
 | `POSTGRES_HOST` · `POSTGRES_PORT` · `POSTGRES_PASSWORD` | Ledger. Host and password are required — the process refuses to import without them |
 | `REDIS_HOST` · `REDIS_PORT` | Task queue |
+| `S3_BUCKET` | Image bucket. Required: the backend and worker refuse to start without it. Compose creates it |
+| `RUSTFS_ACCESS_KEY` · `RUSTFS_SECRET_KEY` | RustFS credentials; compose passes them to the app as `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` |
+| `AWS_ACCESS_KEY_ID` · `AWS_SECRET_ACCESS_KEY` · `AWS_DEFAULT_REGION` · `S3_ENDPOINT_URL` · `S3_PUBLIC_ENDPOINT_URL` | Only needed outside compose. The public endpoint signs the image URLs the browser opens; leave both endpoints unset for AWS |
 | `VLLM_BASE_URL` · `VLLM_API_KEY` · `SPECIALIST_MODEL` | The specialist endpoint, served separately (see above) |
 | `ANTHROPIC_API_KEY` · `FRONTIER_MODEL` | The frontier fallback |
 
@@ -225,7 +232,7 @@ Model, queue, and upload settings load in [`config.py`](src/invoice_pipeline/con
 
 ## Tests & CI
 
-219 tests ([`tests/`](tests/)) across the workflow's routing and fallback logic, the extractors and their retryable/permanent error split, the task queue worker, the graph runner, reconciliation, image loading, the CORD converter, the training-data adapter, the schema, DB operations, the API routers, and the evaluation harness (alignment, comparison, metrics, reporting, and the runner). CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `ruff` lint + format checks and the full `pytest` suite on every push.
+Nearly 500 tests ([`tests/`](tests/)) across the workflow's routing and fallback logic, the extractors and their retryable/permanent error split, the task queue worker, the graph runner, object storage, reconciliation, image loading, the CORD converter, the training-data adapter, the schema, DB operations, the API routers, and the evaluation harness (alignment, comparison, metrics, reporting, and the runner). CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `ruff` lint + format checks and the full `pytest` suite on every push.
 
 ## Tech stack
 
@@ -240,7 +247,7 @@ This is an actively-developed learning project, not a production product. Honest
 
 - **The benchmark set is small and single-reviewer.** 124 documents verified by one person, with single-digit support on some fields — individual per-field numbers carry wide error bars; the headline macro/micro-F1 figures are the ones that hold up.
 - **No per-document cost measurement.** The routing design is premised on cost, but the harness doesn't measure it: the frontier arm bills per token while the specialist bills GPU-time on an autoscaling container, and collapsing those into one honest $/document figure requires utilization assumptions this project deliberately doesn't commit to.
-- **No observability/tracing wired in.** Nothing currently traces a run's prompts, latency, or the specialist-vs-frontier split per job.
+- **No observability/tracing wired in.** Nothing currently traces a run's prompts or latency. Which model produced each extraction, and why, is recorded per job in the database.
 - **No auth.** The API and UI are wide open — fine for local/personal use, not for anything multi-user.
-- Training data leans template-heavy (FATURA is synthetic) and receipt-heavy (CORD/SROIE); real-world invoice layout diversity is still limited, so out-of-domain documents lean more on the frontier fallback.
-- Uploaded files are stored on **local disk** (no S3/object storage) — deliberately scoped down for a personal project.
+- Training data leans template-heavy (FATURA is synthetic) and receipt-heavy (CORD/SROIE); real-world invoice layout diversity is still limited, so expect more reviewer corrections on out-of-domain documents.
+- **`grand_total` is required by the schema**, so a model has to produce one even when the document doesn't print it. The reviewer has to catch those.
