@@ -66,7 +66,9 @@ class Extraction(SQLModel, table=True):
 
 class Job(SQLModel, table=True):
     id: int | None = Field(default=None, primary_key=True)
-    created_at: datetime = Field(default_factory=datetime.now)
+    created_at: datetime = Field(
+        default_factory=lambda: datetime.now(UTC), sa_type=DateTime(timezone=True)
+    )
     attempts: int = Field(default=1)
     status: Literal["pending", "complete", "extraction_failed", "error", "retrying"] = (
         Field(default="pending", sa_type=String)
