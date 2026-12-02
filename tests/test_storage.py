@@ -1,7 +1,10 @@
 import asyncio
 import io
+import logging
 import socket
 import urllib.request
+import uuid
+from datetime import UTC, datetime, timedelta
 
 import aioboto3
 import pytest
@@ -13,8 +16,10 @@ from invoice_pipeline import config
 from invoice_pipeline.storage.client import build_s3_client
 from invoice_pipeline.storage.operations import (
     create_presigned_url,
+    delete_uploads_s3,
     get_upload_s3,
     is_storage_reachable,
+    list_uploads_s3,
     save_upload_s3,
 )
 
@@ -183,3 +188,125 @@ def test_get_s3_bucket_returns_the_configured_name(monkeypatch):
     monkeypatch.setenv("S3_BUCKET", "invoice-pipeline-dev")
 
     assert config.get_s3_bucket() == "invoice-pipeline-dev"
+
+
+@pytest.mark.anyio
+async def test_batch_delete_removes_only_the_given_objects(s3):
+    for key in ("uploads/e1.png", "uploads/e2.png", "uploads/keep.png"):
+        await s3.put_object(Bucket=_BUCKET, Key=key, Body=b"img")
+
+    failed = await delete_uploads_s3(s3, ["uploads/e1.png", "uploads/e2.png"])
+
+    assert failed == []
+    assert await get_upload_s3(s3, "uploads/keep.png") == b"img"
+    for key in ("uploads/e1.png", "uploads/e2.png"):
+        with pytest.raises(ClientError):
+            await s3.head_object(Bucket=_BUCKET, Key=key)
+
+
+@pytest.mark.anyio
+async def test_batch_delete_of_a_missing_key_is_not_a_failure(s3):
+    # S3 deletes are idempotent: a rerun must not fail on an already-gone key
+    assert await delete_uploads_s3(s3, ["uploads/never-uploaded.png"]) == []
+
+
+@pytest.mark.anyio
+async def test_batch_delete_of_nothing_sends_no_request(s3):
+    # S3 rejects an empty batch as MalformedXML; most nightly runs have no orphans
+    assert await delete_uploads_s3(s3, []) == []
+
+
+class _PartlyFailingS3:
+    async def delete_objects(self, *, Bucket, Delete):
+        # S3 answers 200 even when single deletes fail
+        return {
+            "Deleted": [{"Key": "uploads/ok.png"}],
+            "Errors": [
+                {"Key": "uploads/bad.png", "Code": "AccessDenied", "Message": "no"},
+                {"Key": "uploads/bare.png"},
+            ],
+        }
+
+
+@pytest.mark.anyio
+async def test_batch_delete_returns_and_logs_the_keys_that_failed(monkeypatch, caplog):
+    monkeypatch.setenv("S3_BUCKET", _BUCKET)
+
+    with caplog.at_level(logging.INFO, logger="invoice_pipeline.storage.operations"):
+        failed = await delete_uploads_s3(
+            _PartlyFailingS3(),
+            ["uploads/ok.png", "uploads/bad.png", "uploads/bare.png"],
+        )
+
+    assert failed == ["uploads/bad.png", "uploads/bare.png"]
+    # deletes are irreversible: the log is the only record of what was removed
+    assert "uploads/ok.png" in caplog.text
+    assert "AccessDenied" in caplog.text
+
+
+@pytest.fixture
+async def empty_bucket(s3, monkeypatch):
+    # listing tests need a bucket no other test has written to
+    name = f"listing-{uuid.uuid4().hex[:12]}"
+    await s3.create_bucket(Bucket=name)
+    monkeypatch.setenv("S3_BUCKET", name)
+    return name
+
+
+async def _put(s3, bucket: str, *keys: str) -> None:
+    await asyncio.gather(
+        *(s3.put_object(Bucket=bucket, Key=k, Body=b"img") for k in keys)
+    )
+
+
+async def _batches(s3, cutoff: datetime) -> list[set[str]]:
+    return [batch async for batch in list_uploads_s3(s3, cutoff)]
+
+
+def _future() -> datetime:
+    return datetime.now(UTC) + timedelta(minutes=5)
+
+
+def _past() -> datetime:
+    return datetime.now(UTC) - timedelta(minutes=5)
+
+
+@pytest.mark.anyio
+async def test_listing_yields_uploads_older_than_the_cutoff(s3, empty_bucket):
+    await _put(s3, empty_bucket, "uploads/a.png", "uploads/b.jpeg")
+
+    assert await _batches(s3, _future()) == [{"uploads/a.png", "uploads/b.jpeg"}]
+
+
+@pytest.mark.anyio
+async def test_listing_skips_objects_newer_than_the_cutoff(s3, empty_bucket):
+    # an upload whose job row isn't committed yet must never look like an orphan
+    await _put(s3, empty_bucket, "uploads/a.png")
+
+    assert await _batches(s3, _past()) == []
+
+
+@pytest.mark.anyio
+async def test_listing_ignores_objects_outside_uploads(s3, empty_bucket):
+    await _put(s3, empty_bucket, "uploads/a.png", "exports/x.jsonl", "uploadsX.png")
+
+    assert await _batches(s3, _future()) == [{"uploads/a.png"}]
+
+
+@pytest.mark.anyio
+async def test_listing_an_empty_bucket_yields_nothing(s3, empty_bucket):
+    # S3 omits "Contents" entirely when nothing matches
+    assert await _batches(s3, _future()) == []
+
+
+@pytest.mark.anyio
+async def test_listing_walks_every_page_one_batch_per_page(s3, empty_bucket):
+    keys = {f"uploads/{i:04}.png" for i in range(1005)}
+    await _put(s3, empty_bucket, *keys)
+
+    batches = await _batches(s3, _future())
+
+    # S3 returns at most 1000 keys per page; delete_objects accepts at most 1000
+    assert len(batches) == 2
+    assert all(len(b) <= 1000 for b in batches)
+    assert set().union(*batches) == keys

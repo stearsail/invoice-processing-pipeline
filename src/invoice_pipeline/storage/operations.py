@@ -1,4 +1,6 @@
 import asyncio
+from collections.abc import AsyncIterator
+from datetime import datetime
 import logging
 from fastapi import UploadFile
 from types_aiobotocore_s3 import S3Client
@@ -39,6 +41,25 @@ async def save_upload_s3(
     )
 
 
+async def delete_uploads_s3(s3_client: S3Client, keys: list[str]) -> list[str]:
+    if not keys:
+        return []
+    objects = {"Objects": [{"Key": key} for key in keys]}
+    responses = await s3_client.delete_objects(
+        Bucket=config.get_s3_bucket(), Delete=objects
+    )
+    for deleted in responses.get("Deleted", []):
+        logger.info("Deleted S3 object (key: %s)", deleted["Key"])
+    for error in responses.get("Errors", []):
+        logger.warning(
+            "Failed deletion for S3 object (KEY: %s, CODE %s: %s)",
+            error["Key"],
+            error.get("Code"),
+            error.get("Message"),
+        )
+    return [error["Key"] for error in responses.get("Errors", [])]
+
+
 async def get_upload_s3(s3_client: S3Client, key: str) -> bytes:
     response = await s3_client.get_object(Bucket=config.get_s3_bucket(), Key=key)
     async with response["Body"] as stream:
@@ -55,3 +76,18 @@ async def create_presigned_url(
         ExpiresIn=expires_in,
     )
     return url
+
+
+async def list_uploads_s3(
+    s3_client: S3Client, cutoff: datetime
+) -> AsyncIterator[set[str]]:
+    paginator = s3_client.get_paginator("list_objects_v2")
+    operation_parameters = {"Bucket": config.get_s3_bucket(), "Prefix": "uploads/"}
+    page_iterator = paginator.paginate(**operation_parameters)
+    async for page in page_iterator:
+        keys = set()
+        for obj in page.get("Contents", []):
+            if obj["LastModified"] < cutoff:
+                keys.add(obj["Key"])
+        if keys:
+            yield keys
