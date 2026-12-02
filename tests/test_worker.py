@@ -495,10 +495,10 @@ def test_worker_settings_keep_no_arq_results():
 
 
 def test_time_budget_is_ordered_so_the_inner_deadline_fires_first():
-    assert (
-        config.EXTRACTION_DEADLINE_S
-        >= config.SPECIALIST_TIMEOUT_S + 2 * config.FRONTIER_TIMEOUT_S
-    )
+    # one specialist call, then at most one frontier call
+    slowest_run = config.SPECIALIST_TIMEOUT_S + config.FRONTIER_TIMEOUT_S
+    assert slowest_run < config.EXTRACTION_DEADLINE_S
+    assert config.EXTRACTION_DEADLINE_S < slowest_run + config.FRONTIER_TIMEOUT_S
     assert config.JOB_TIMEOUT_S > config.EXTRACTION_DEADLINE_S
     assert worker.WorkerSettings.job_timeout == config.JOB_TIMEOUT_S
 
