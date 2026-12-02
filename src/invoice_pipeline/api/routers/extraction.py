@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/extraction", tags=["extraction"])
 
 _MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+_MAX_UPLOAD_FILES = 50
 
 
 @dataclass
@@ -40,6 +41,11 @@ class UploadChecks:
 async def _check_uploads(files: list[UploadFile]) -> UploadChecks:
     accepted_files = []
     rejected_files = []
+    if len(files) > _MAX_UPLOAD_FILES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Too many files: {len(files)} (maximum {_MAX_UPLOAD_FILES} per upload)",
+        )
     duplicates = await _find_batch_duplicates(files)
     for file in files:
         size_not_ok = _check_size(file)

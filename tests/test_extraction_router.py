@@ -445,3 +445,46 @@ async def test_a_bug_while_enqueueing_is_not_swallowed(
 
     with pytest.raises(TypeError):
         await _upload_three(in_memory_session_factory, pool, bucket)
+
+
+@pytest.mark.anyio
+async def test_upload_accepts_exactly_the_maximum_number_of_files(
+    in_memory_session_factory, bucket, monkeypatch
+):
+    monkeypatch.setattr(extraction, "_MAX_UPLOAD_FILES", 3)
+
+    response = await _upload_three(in_memory_session_factory, AsyncMock(), bucket)
+
+    assert len(response.jobs) == 3
+
+
+@pytest.mark.anyio
+async def test_upload_over_the_file_limit_is_refused_before_any_work(
+    in_memory_session_factory, bucket, monkeypatch
+):
+    monkeypatch.setattr(extraction, "_MAX_UPLOAD_FILES", 2)
+    hashing = AsyncMock(return_value=[])
+    monkeypatch.setattr(extraction, "_find_batch_duplicates", hashing)
+    pool = AsyncMock()
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _upload_three(in_memory_session_factory, pool, bucket)
+
+    assert exc_info.value.status_code == 422
+    # the frontend only displays a string detail; it must name both numbers
+    assert isinstance(exc_info.value.detail, str)
+    assert "3" in exc_info.value.detail
+    assert "maximum 2" in exc_info.value.detail
+    hashing.assert_not_awaited()
+    assert bucket.objects == {}
+    assert await _job_rows(in_memory_session_factory) == []
+    pool.enqueue_job.assert_not_awaited()
+
+
+def test_upload_limits_match_the_frontend():
+    page = config.PROJECT_ROOT / "frontend" / "src" / "pages" / "UploadPage.jsx"
+    source = page.read_text()
+    megabytes = extraction._MAX_UPLOAD_BYTES // (1024 * 1024)
+
+    assert f"const MAX_UPLOAD_FILES = {extraction._MAX_UPLOAD_FILES}\n" in source
+    assert f"const MAX_UPLOAD_BYTES = {megabytes} * 1024 * 1024\n" in source
