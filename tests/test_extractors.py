@@ -352,19 +352,6 @@ async def test_frontier_reraises_connectivity_errors_for_arq_retry():
         await extractor.extract_invoice(b"image-bytes")
 
 
-@pytest.mark.anyio
-async def test_frontier_appends_extra_context_to_prompt():
-    invoice = _invoice()
-    client = _fake_frontier_client(invoice)
-    extractor = _frontier(client)
-
-    await extractor.extract_invoice(b"image-bytes", "issues: grand total mismatch")
-
-    sent = client.with_structured_output.return_value.ainvoke.await_args.args[0][0]
-    prompt = sent["content"][0]["text"]
-    assert "issues: grand total mismatch" in prompt
-
-
 _REQ = httpx.Request("POST", "http://api.test/v1")
 
 

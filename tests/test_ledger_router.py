@@ -491,3 +491,15 @@ async def test_retry_job_refuses_a_job_that_is_not_in_error(session):
 
     assert exc_info.value.status_code == 409
     pool.enqueue_job.assert_not_awaited()
+
+
+def test_rows_from_the_removed_reconcile_retry_still_load():
+    # nothing writes this trigger anymore, but stored rows carry it
+    job = Job(id=1, file_key="a.png", status="complete")
+
+    response = _to_response(
+        job, _extraction_row(extractor="frontier", trigger="reconcile_retry"), None
+    )
+
+    assert response.extraction_error is None
+    assert response.extraction.trigger == "reconcile_retry"

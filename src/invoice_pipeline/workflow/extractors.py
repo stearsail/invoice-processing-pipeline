@@ -129,9 +129,7 @@ class FrontierExtractor:
         )
         self._model_name = model_name
 
-    async def extract_invoice(
-        self, img: bytes, extra_context: str = ""
-    ) -> ExtractionResult:
+    async def extract_invoice(self, img: bytes) -> ExtractionResult:
         try:
             img_b64, mime_type = await asyncio.to_thread(encode_image_b64, img)
             message = {
@@ -141,8 +139,7 @@ class FrontierExtractor:
                         "type": "text",
                         "text": """Extract structured data from this receipt/invoice image as JSON. 
                         Read the currency, number formatting, and locale directly from what's visible in the document 
-                        — do not assume any specific country's conventions."""
-                        + extra_context,
+                        — do not assume any specific country's conventions.""",
                     },
                     {
                         "type": "image",

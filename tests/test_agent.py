@@ -16,7 +16,6 @@ from invoice_pipeline.workflow.extractors import (
 from invoice_pipeline.workflow.graph import build_graph
 from invoice_pipeline.workflow.state import ExtractionRecord
 from invoice_pipeline.schema import Invoice, LineItem
-from invoice_pipeline.util.reconciliation import ReconciliationIssue
 
 
 def _invoice(**overrides) -> Invoice:
@@ -45,15 +44,13 @@ def _unreconciled_invoice() -> Invoice:
 
 
 class _FakeExtractor:
-    # records calls so tests can count paid frontier calls and inspect retry context
+    # records calls so tests can count paid frontier calls
     def __init__(self, result: ExtractionResult | None = None):
         self.result = result
         self.calls = []
 
-    async def extract_invoice(
-        self, img: bytes, extra_context: str | None = None
-    ) -> ExtractionResult:
-        self.calls.append({"img": img, "extra_context": extra_context})
+    async def extract_invoice(self, img: bytes) -> ExtractionResult:
+        self.calls.append(img)
         return self.result
 
 
@@ -85,7 +82,7 @@ def _initial_state(**overrides):
     return state
 
 
-# the longest legitimate path is 5 node steps; a runaway retry loop fails fast
+# the longest legitimate path is 4 node steps; a runaway loop fails fast
 _LOOP_GUARD = {"recursion_limit": 12}
 
 
@@ -207,85 +204,29 @@ async def test_total_failure_still_persists_every_attempt_with_none_final(persis
 
 
 @pytest.mark.anyio
-async def test_mismatch_retries_via_frontier_and_the_retry_becomes_final(persisted):
+async def test_mismatch_goes_to_review_without_a_frontier_call(persisted):
+    # a mismatch can be the document's own: only the reviewer can tell
+    specialist_invoice = _unreconciled_invoice()
     graph, _, frontier = _build(
-        specialist_result=_extracted(_unreconciled_invoice()),
+        specialist_result=_extracted(specialist_invoice),
         frontier_result=_extracted(_invoice()),
     )
 
     result = await graph.ainvoke(_initial_state(), config=_LOOP_GUARD)
 
-    assert len(frontier.calls) == 1
-    assert result["selected"] == 1
-    rows = _rows(persisted)
-    assert [(r.extractor, r.trigger, r.is_final) for r in rows] == [
-        ("specialist", "initial", False),
-        ("frontier", "reconcile_retry", True),
-    ]
-    # each record keeps the issues found on its own invoice
-    assert any("Grand total computation" in m for m in _issue_messages(rows[0]))
-    assert rows[1].issues == []
-
-
-@pytest.mark.anyio
-async def test_mismatch_surviving_the_retry_goes_to_review_without_a_second_retry(
-    persisted,
-):
-    graph, _, frontier = _build(
-        specialist_result=_extracted(_unreconciled_invoice()),
-        frontier_result=_extracted(_unreconciled_invoice()),
-    )
-
-    await graph.ainvoke(_initial_state(), config=_LOOP_GUARD)
-
-    assert len(frontier.calls) == 1
-    rows = _rows(persisted)
-    assert _final(rows) == [rows[1]]
-    assert any("Grand total computation" in m for m in _issue_messages(rows[1]))
-
-
-@pytest.mark.anyio
-async def test_failed_review_retry_keeps_the_specialist_invoice_final(persisted):
-    # regression: a failed retry must neither discard the draft nor take credit for it
-    specialist_invoice = _unreconciled_invoice()
-    graph, _, frontier = _build(
-        specialist_result=_extracted(specialist_invoice),
-        frontier_result=_failed("invalid_output: frontier boom"),
-    )
-
-    result = await graph.ainvoke(_initial_state(), config=_LOOP_GUARD)
-
+    assert frontier.calls == []
     assert result["selected"] == 0
-    assert result["extractions"][0].invoice is specialist_invoice
     rows = _rows(persisted)
     assert [(r.extractor, r.trigger, r.is_final) for r in rows] == [
-        ("specialist", "initial", True),
-        ("frontier", "reconcile_retry", False),
+        ("specialist", "initial", True)
     ]
+    # the printed values reach the reviewer unchanged, with the issue attached
     assert rows[0].invoice_data == specialist_invoice.model_dump(mode="json")
-    # the unresolved issue still reaches the reviewer, on the record they'll see
     assert any("Grand total computation" in m for m in _issue_messages(rows[0]))
-    assert rows[1].parse_error == "invalid_output: frontier boom"
 
 
 @pytest.mark.anyio
-async def test_failed_review_retry_calls_frontier_exactly_once(persisted):
-    # regression: the budget is spent when the frontier is called, not when it
-    # succeeds; otherwise the still-selected specialist draft loops back forever
-    graph, _, frontier = _build(
-        specialist_result=_extracted(_unreconciled_invoice()),
-        frontier_result=_failed("invalid_output: frontier boom"),
-    )
-
-    await graph.ainvoke(_initial_state(), config=_LOOP_GUARD)
-
-    assert len(frontier.calls) == 1
-
-
-@pytest.mark.anyio
-async def test_frontier_fallback_with_issues_does_not_trigger_a_review_retry(
-    persisted,
-):
+async def test_frontier_fallback_with_issues_is_not_called_again(persisted):
     graph, _, frontier = _build(
         specialist_result=_failed("invalid_output: not valid json"),
         frontier_result=_extracted(_unreconciled_invoice()),
@@ -293,38 +234,17 @@ async def test_frontier_fallback_with_issues_does_not_trigger_a_review_retry(
 
     await graph.ainvoke(_initial_state(), config=_LOOP_GUARD)
 
-    assert len(frontier.calls) == 1
-    # the fallback is a fresh read, not a review retry: no issues are fed back
-    assert frontier.calls[0]["extra_context"] in (None, "")
+    assert frontier.calls == [b"image-bytes"]
     rows = _rows(persisted)
     assert _final(rows) == [rows[1]]
     assert len(rows[1].issues) == 1
 
 
 @pytest.mark.anyio
-async def test_review_retry_feeds_the_selected_records_issues_to_the_frontier(
-    persisted,
-):
-    graph, _, frontier = _build(
-        specialist_result=_extracted(_unreconciled_invoice()),
-        frontier_result=_extracted(_invoice()),
-    )
-
-    await graph.ainvoke(_initial_state(), config=_LOOP_GUARD)
-
-    extra_context = frontier.calls[0]["extra_context"]
-    assert "Grand total computation" in extra_context
-    # plain messages, not the repr of ReconciliationIssue objects
-    assert "ReconciliationIssue(" not in extra_context
-    # appended to the base prompt, so it must not start glued to its last word
-    assert extra_context.startswith("\n")
-
-
-@pytest.mark.anyio
 async def test_persisted_rows_carry_model_name_and_json_safe_payloads(persisted):
     graph, _, _ = _build(
-        specialist_result=_extracted(_unreconciled_invoice(), model="qwen-ft"),
-        frontier_result=_extracted(_invoice(), model="claude-test"),
+        specialist_result=_failed("invalid_output: x", model="qwen-ft"),
+        frontier_result=_extracted(_unreconciled_invoice(), model="claude-test"),
     )
 
     await graph.ainvoke(_initial_state(job_id=7), config=_LOOP_GUARD)
@@ -333,13 +253,13 @@ async def test_persisted_rows_carry_model_name_and_json_safe_payloads(persisted)
     assert [r.model for r in rows] == ["qwen-ft", "claude-test"]
     assert all(r.job_id == 7 for r in rows)
     # Decimal must be serialized for the JSON column
-    assert rows[1].invoice_data["grand_total"] == "100"
-    assert rows[0].issues[0]["category"] == "mismatch"
+    assert rows[1].invoice_data["grand_total"] == "500"
+    assert rows[1].issues[0]["category"] == "mismatch"
     # write_extractions numbers the run; the node must not guess it
     assert all(r.run is None for r in rows)
 
 
-# --- issues that a re-read can't fix skip the frontier ----------------------
+# --- issues are for the reviewer, never a reason to call the frontier -------
 
 
 @pytest.mark.anyio
@@ -420,37 +340,56 @@ async def test_receipt_without_a_subtotal_skips_the_frontier(persisted):
 
 
 @pytest.mark.anyio
-async def test_mismatch_alongside_a_duplicate_still_retries_once(duplicates, persisted):
-    graph, _, frontier = _build(
-        specialist_result=_extracted(_unreconciled_invoice()),
-        frontier_result=_extracted(_invoice()),
-    )
-
+async def test_mismatch_alongside_a_duplicate_reports_both(duplicates, persisted):
+    graph, _, frontier = _build(specialist_result=_extracted(_unreconciled_invoice()))
     duplicates["approved"] = MagicMock(id=42, job_id=7)
 
     await graph.ainvoke(_initial_state(), config=_LOOP_GUARD)
 
-    assert len(frontier.calls) == 1
-    assert _final(_rows(persisted))[0].extractor == "frontier"
+    assert frontier.calls == []
+    [row] = _rows(persisted)
+    assert [i["category"] for i in row.issues] == ["mismatch", "duplicate"]
+
+
+# --- wiring ------------------------------------------------------------------
+
+
+def _paths(edges: dict[str, list[str]], node: str = "__start__", seen=()):
+    assert node not in seen, f"the graph loops back to {node}"
+    if node == "__end__":
+        yield [*seen, node]
+    for target in edges.get(node, []):
+        yield from _paths(edges, target, (*seen, node))
+
+
+def test_every_path_persists_right_before_the_end():
+    # LangGraph accepts a missing edge: the run just ends early, saving nothing
+    graph, _, _ = _build()
+    drawn = graph.get_graph()
+    edges: dict[str, list[str]] = {}
+    for edge in drawn.edges:
+        edges.setdefault(edge.source, []).append(edge.target)
+
+    paths = list(_paths(edges))
+
+    assert len(paths) == 2
+    assert all(path[-2:] == ["persist_extractions", "__end__"] for path in paths)
+    # and no node is left unreachable
+    assert {node for path in paths for node in path} == set(drawn.nodes)
 
 
 # --- routers and nodes in isolation -----------------------------------------
 
 
-def _record(extractor="specialist", invoice=None, issues=()) -> ExtractionRecord:
+def _record(invoice=None) -> ExtractionRecord:
     return ExtractionRecord(
-        extractor=extractor,
+        extractor="specialist",
         model="m",
         trigger="initial",
         invoice=invoice,
         parse_error=None if invoice is not None else "invalid_output: x",
         raw_output=None,
-        issues=list(issues),
     )
-
-
-def _issue(category: str) -> ReconciliationIssue:
-    return ReconciliationIssue(category=category, message=f"{category} issue")
 
 
 def test_route_after_parsing_treats_index_zero_as_a_success():
@@ -464,37 +403,6 @@ def test_route_after_parsing_falls_back_when_nothing_is_selected():
     state = _initial_state(extractions=[_record()], selected=None)
 
     assert nodes.route_after_parsing(state) == "needs_fallback"
-
-
-@pytest.mark.parametrize(
-    "categories, frontier_called, expected",
-    [
-        ([], False, "reconciled"),
-        (["unverifiable"], False, "reconciled"),
-        (["duplicate"], False, "reconciled"),
-        (["unverifiable", "duplicate"], False, "reconciled"),
-        (["mismatch"], False, "retry_via_frontier"),
-        (["unverifiable", "mismatch"], False, "retry_via_frontier"),
-        (["duplicate", "mismatch"], False, "retry_via_frontier"),
-        (["mismatch"], True, "reconciled"),
-    ],
-)
-def test_route_after_reconcile_retries_only_frontier_fixable_issues(
-    categories, frontier_called, expected
-):
-    records = [_record(invoice=_invoice(), issues=[_issue(c) for c in categories])]
-    if frontier_called:
-        # a failed frontier call still spends the budget even though it isn't selected
-        records.append(_record(extractor="frontier"))
-    state = _initial_state(extractions=records, selected=0)
-
-    assert nodes.route_after_reconcile(state) == expected
-
-
-def test_route_after_reconcile_reports_total_failure_when_nothing_is_selected():
-    state = _initial_state(extractions=[_record(), _record("frontier")], selected=None)
-
-    assert nodes.route_after_reconcile(state) == "total_failure"
 
 
 @pytest.mark.anyio
@@ -520,17 +428,14 @@ async def test_validate_reconcile_does_not_mutate_the_incoming_state():
 
 
 @pytest.mark.anyio
-async def test_failed_extractor_node_leaves_selected_out_of_its_update():
-    # returning selected=None would erase an earlier, still-valid selection
-    frontier = _FakeExtractor(_failed("invalid_output: boom"))
-    state = _initial_state(
-        extractions=[
-            _record(invoice=_unreconciled_invoice(), issues=[_issue("mismatch")])
-        ],
-        selected=0,
-    )
+@pytest.mark.parametrize(
+    "node", [nodes.specialist_extract, nodes.frontier_extract], ids=lambda n: n.__name__
+)
+async def test_failed_extractor_node_leaves_selected_out_of_its_update(node):
+    # only a parsed invoice may be selected
+    extractor = _FakeExtractor(_failed("invalid_output: boom"))
 
-    update = await nodes.frontier_review_fallback(frontier, state)
+    update = await node(extractor, _initial_state(extractions=[_record()]))
 
     assert "selected" not in update
     assert len(update["extractions"]) == 2
@@ -549,16 +454,9 @@ async def test_failed_extractor_node_leaves_selected_out_of_its_update():
         pytest.param(
             _extracted(_unreconciled_invoice()),
             _extracted(_invoice()),
-            1,
-            "frontier",
-            id="specialist-issues-retry-resolves",
-        ),
-        pytest.param(
-            _extracted(_unreconciled_invoice()),
-            _failed("frontier boom"),
-            1,
+            0,
             "specialist",
-            id="specialist-issues-retry-fails",
+            id="specialist-has-issues",
         ),
         pytest.param(
             _failed("not valid json"),
@@ -676,11 +574,11 @@ async def test_wrong_specialist_key_fails_the_run_without_paying_for_the_frontie
 
 
 @pytest.mark.anyio
-async def test_wrong_frontier_key_during_review_retry_fails_the_run(
+async def test_wrong_frontier_key_during_the_fallback_fails_the_run(
     monkeypatch, persisted
 ):
     # nothing is written: the job errors and the whole run is retried
-    specialist = _FakeExtractor(_extracted(_unreconciled_invoice()))
+    specialist = _FakeExtractor(_failed("invalid_output: not valid json"))
     frontier = _real_frontier_raising(
         monkeypatch, _status_error(anthropic, "AuthenticationError", 401)
     )

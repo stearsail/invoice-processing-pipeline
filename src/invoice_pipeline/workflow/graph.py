@@ -3,10 +3,8 @@ from invoice_pipeline.workflow.extractors import FrontierExtractor, SpecialistEx
 from langgraph.graph import END, START, StateGraph
 from invoice_pipeline.workflow.nodes import (
     frontier_extract,
-    frontier_review_fallback,
     persist_extractions,
     route_after_parsing,
-    route_after_reconcile,
     specialist_extract,
     validate_reconcile,
 )
@@ -28,9 +26,6 @@ def build_graph(specialist: SpecialistExtractor, frontier: FrontierExtractor):
     builder.add_node("specialist_extract", partial(specialist_extract, specialist))
     builder.add_node("frontier_extract_fallback", partial(frontier_extract, frontier))
     builder.add_node("validate_reconcile", validate_reconcile)
-    builder.add_node(
-        "frontier_review_fallback", partial(frontier_review_fallback, frontier)
-    )
     builder.add_node("persist_extractions", persist_extractions)
 
     builder.add_edge(START, "specialist_extract")
@@ -43,16 +38,7 @@ def build_graph(specialist: SpecialistExtractor, frontier: FrontierExtractor):
         },
     )
     builder.add_edge("frontier_extract_fallback", "validate_reconcile")
-    builder.add_conditional_edges(
-        "validate_reconcile",
-        route_after_reconcile,
-        {
-            "retry_via_frontier": "frontier_review_fallback",
-            "reconciled": "persist_extractions",
-            "total_failure": "persist_extractions",
-        },
-    )
-    builder.add_edge("frontier_review_fallback", "validate_reconcile")
+    builder.add_edge("validate_reconcile", "persist_extractions")
     builder.add_edge("persist_extractions", END)
     return builder.compile()
 
