@@ -1,4 +1,4 @@
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import get_args
 from decimal import Decimal
 
@@ -13,12 +13,13 @@ from invoice_pipeline.db.models import Extraction, Job, LedgerEntry
 from invoice_pipeline.db.operations import (
     PENDING_STATUSES,
     approve_job,
-    create_job,
+    create_jobs,
     delete_job_entry,
     find_duplicate,
     find_pending_duplicate,
     mark_job_orphaned,
     query_errored_jobs,
+    query_file_keys,
     query_pending_jobs,
     query_resolved_ledger,
     query_job,
@@ -59,7 +60,8 @@ def _invoice(**overrides) -> Invoice:
 
 
 async def _job(session, file_key: str = "a1b2c3d4.png"):
-    return await create_job(session, file_key=file_key)
+    [job] = await create_jobs(session, [file_key])
+    return job
 
 
 async def _finished_job(
@@ -344,21 +346,27 @@ async def test_find_pending_duplicate_skips_the_query_without_both_keys(
 
 
 @pytest.mark.anyio
-async def test_create_job_persists_and_assigns_id(session):
-    job = await create_job(session, file_key="a1b2c3d4.png")
+async def test_create_jobs_persists_one_pending_job_per_key_in_order(session):
+    keys = ["uploads/b.png", "uploads/a.png", "uploads/c.png"]
 
-    assert job.id is not None
-    assert job.status == "pending"
-    assert job.file_key == "a1b2c3d4.png"
-    assert job.error is None
+    jobs = await create_jobs(session, keys)
+
+    # upload pairs each returned job with its file by position
+    assert [j.file_key for j in jobs] == keys
+    assert len({j.id for j in jobs}) == 3
+    assert None not in {j.id for j in jobs}
+    assert {j.status for j in jobs} == {"pending"}
+    assert {j.error for j in jobs} == {None}
 
 
 @pytest.mark.anyio
-async def test_multiple_jobs_get_distinct_ids(session):
-    job_one = await create_job(session, file_key="a1b2c3d4.png")
-    job_two = await create_job(session, file_key="e5f6g7h8.png")
+async def test_create_jobs_stores_all_rows_or_none(session):
+    # a NULL key fails mid-batch: the valid rows around it must not survive
+    with pytest.raises(IntegrityError):
+        await create_jobs(session, ["uploads/a.png", None, "uploads/c.png"])
 
-    assert job_one.id != job_two.id
+    await session.rollback()
+    assert (await session.exec(select(Job))).all() == []
 
 
 @pytest.mark.anyio
@@ -598,7 +606,7 @@ _TERMINAL_STATUSES = [s for s in _ALL_JOB_STATUSES if s not in PENDING_STATUSES]
 
 
 async def _job_with_status(session, status: str, attempts: int = 1) -> Job:
-    job = await create_job(session, file_key=f"{status}.png")
+    job = await _job(session, f"{status}.png")
     return await update_job(
         session,
         job_id=job.id,
@@ -657,9 +665,37 @@ async def test_reaper_select_and_update_agree_on_which_statuses_are_pending(
 
 
 @pytest.mark.anyio
+async def test_query_pending_jobs_can_be_limited_to_older_jobs(session):
+    now = datetime.now(UTC)
+    old, fresh, old_done = [await _job(session, f"{n}.png") for n in "abc"]
+    old.created_at = old_done.created_at = now - timedelta(minutes=10)
+    old_done.status = "complete"
+    await session.commit()
+
+    limited = await query_pending_jobs(
+        session, created_before=now - timedelta(minutes=5)
+    )
+
+    # the cutoff narrows the pending filter, it must not replace it
+    assert [j.id for j in limited] == [old.id]
+    # the ledger's pending page passes no cutoff and must see every pending job
+    assert {j.id for j in await query_pending_jobs(session)} == {old.id, fresh.id}
+
+
+def test_every_created_at_column_is_timezone_aware():
+    # a naive column makes comparisons with the reaper's UTC cutoff raise or drift
+    for model in (Job, Extraction):
+        assert model.__table__.c.created_at.type.timezone is True
+
+
+def test_new_jobs_are_stamped_in_utc():
+    assert Job(file_key="a.png").created_at.utcoffset() == timedelta(0)
+
+
+@pytest.mark.anyio
 async def test_a_job_can_have_only_one_ledger_entry(session):
     # approve_job upserts; this pins the database constraint behind it
-    job = await create_job(session, file_key="once.png")
+    job = await _job(session, "once.png")
     session.add_all(
         [
             LedgerEntry(
@@ -794,3 +830,24 @@ async def test_write_extractions_round_trips_json_payloads(session):
     assert row.invoice_data == invoice_data
     assert row.invoice_data["grand_total"] == "12.50"
     assert row.issues == issues
+
+
+@pytest.mark.anyio
+async def test_query_file_keys_returns_only_the_keys_a_job_points_at(session):
+    await _job(session, "uploads/a.png")
+    await _job(session, "uploads/b.png")
+    await _job(session, "uploads/not-asked-about.png")
+
+    known = await query_file_keys(
+        session, {"uploads/a.png", "uploads/b.png", "uploads/orphan.png"}
+    )
+
+    # only keys from the batch, and never other jobs' keys: those would be deleted as orphans
+    assert sorted(known) == ["uploads/a.png", "uploads/b.png"]
+
+
+@pytest.mark.anyio
+async def test_query_file_keys_finds_nothing_for_unknown_keys(session):
+    await _job(session, "uploads/a.png")
+
+    assert list(await query_file_keys(session, {"uploads/orphan.png"})) == []

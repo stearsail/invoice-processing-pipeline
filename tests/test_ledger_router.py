@@ -19,7 +19,7 @@ from invoice_pipeline.api.routers.ledger import (
     retry_job,
 )
 from invoice_pipeline.db.models import Extraction, Job, LedgerEntry
-from invoice_pipeline.db.operations import create_job, update_job, write_extractions
+from invoice_pipeline.db.operations import create_jobs, update_job, write_extractions
 from invoice_pipeline.queue.jobs import arq_job_id
 from invoice_pipeline.schema import Invoice
 
@@ -193,7 +193,7 @@ def _invoice(**overrides) -> Invoice:
 async def _job_with_status(
     session, status: str, attempts: int = 1, error: str | None = None
 ) -> Job:
-    job = await create_job(session, file_key=f"{status}.png")
+    [job] = await create_jobs(session, [f"{status}.png"])
     return await update_job(
         session,
         job_id=job.id,

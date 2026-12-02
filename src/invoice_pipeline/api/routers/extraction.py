@@ -6,6 +6,7 @@ import logging
 import os
 from arq import ArqRedis
 from PIL import Image, UnidentifiedImageError
+from redis.exceptions import RedisError
 from invoice_pipeline.queue.jobs import arq_job_id
 from invoice_pipeline.queue.pool import get_redis_pool
 import uuid
@@ -19,7 +20,7 @@ from invoice_pipeline.api.schema.responses import (
     UploadResponse,
 )
 from invoice_pipeline.db.engine import get_async_session
-from invoice_pipeline.db.operations import create_job, query_job
+from invoice_pipeline.db.operations import create_jobs, query_job
 from invoice_pipeline.storage.client import get_s3_client, get_s3_signer
 from types_aiobotocore_s3 import S3Client
 from invoice_pipeline.storage.operations import create_presigned_url, save_upload_s3
@@ -132,18 +133,27 @@ async def upload(
     pool: ArqRedis = Depends(get_redis_pool),
 ) -> UploadResponse:
     upload_checks = await _check_uploads(files)
-    created_jobs = []
+    keys = []
     for file, fmt in upload_checks.accepted:
         key = _build_file_key(fmt)
         await save_upload_s3(s3_client, file, key, f"image/{fmt}")
-        job = await create_job(session, key)
-        created_jobs.append(job)
-        arq_job = await pool.enqueue_job(
-            "process_job", job.id, job.file_key, _job_id=arq_job_id(job.id)
-        )
+        keys.append(key)
+    # no S3 cleanup on failure: a failed commit may have landed, so the worker's cron decides
+    jobs = await create_jobs(session, keys)
+    for job in jobs:
+        try:
+            arq_job = await pool.enqueue_job(
+                "process_job", job.id, job.file_key, _job_id=arq_job_id(job.id)
+            )
+        except RedisError:
+            # the job is committed: failing here would make the client re-upload it
+            logger.warning(
+                "Job %s was created but not enqueued; the reaper will mark it as an error",
+                job.id,
+                exc_info=True,
+            )
+            continue
         if arq_job is None:
-            # a brand-new row should never collide; if it does, Redis still
-            # holds a job from before the DB was reset (ids restarted)
             logger.warning(
                 "Job %s (%s) already exists in arq on upload; not enqueued. "
                 "Redis likely holds a stale job from before a DB reset",
@@ -151,7 +161,7 @@ async def upload(
                 arq_job_id(job.id),
             )
     return UploadResponse(
-        jobs=[JobCreation(job_id=job.id, status=job.status) for job in created_jobs],
+        jobs=[JobCreation(job_id=job.id, status=job.status) for job in jobs],
         rejected=upload_checks.rejected,
     )
 

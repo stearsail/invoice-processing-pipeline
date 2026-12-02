@@ -8,6 +8,11 @@ import aioboto3
 import pytest
 from fastapi import HTTPException, UploadFile
 from PIL import Image
+from botocore.exceptions import EndpointConnectionError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import OutOfMemoryError as RedisOutOfMemoryError
+from redis.exceptions import TimeoutError as RedisTimeoutError
+from sqlalchemy.exc import OperationalError
 from starlette.datastructures import Headers
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlmodel import SQLModel, select
@@ -17,7 +22,7 @@ from invoice_pipeline import config
 from invoice_pipeline.api.routers import extraction
 from invoice_pipeline.api.schema.responses import RejectedFile
 from invoice_pipeline.db.models import Job
-from invoice_pipeline.db.operations import create_job
+from invoice_pipeline.db.operations import create_jobs
 from invoice_pipeline.queue.jobs import arq_job_id
 from invoice_pipeline.storage.client import build_s3_client
 
@@ -62,10 +67,13 @@ def _upload_file(
 
 class _FakeS3:
     # records what the real put_object would store, keyed by object key
-    def __init__(self):
+    def __init__(self, fail_on_put: int | None = None):
         self.objects: dict[str, dict] = {}
+        self._fail_on_put = fail_on_put
 
     async def put_object(self, *, Bucket, Key, Body, ContentType):
+        if len(self.objects) + 1 == self._fail_on_put:
+            raise EndpointConnectionError(endpoint_url="http://rustfs:9000")
         self.objects[Key] = {
             "bucket": Bucket,
             "body": Body,
@@ -311,7 +319,8 @@ async def signer(monkeypatch):
 
 async def _stored_job(factory, key: str = "uploads/abc.png") -> Job:
     async with factory() as session:
-        return await create_job(session, file_key=key)
+        [job] = await create_jobs(session, [key])
+        return job
 
 
 @pytest.mark.anyio
@@ -347,3 +356,92 @@ async def test_image_for_an_unknown_job_is_a_404(in_memory_session_factory, sign
             )
 
     assert exc_info.value.status_code == 404
+
+
+def _db_down() -> OperationalError:
+    return OperationalError("INSERT INTO job", {}, Exception("connection refused"))
+
+
+async def _upload_three(factory, pool, s3):
+    files = [_upload_file(f"{n}.png") for n in "abc"]
+    return await _upload(factory, files, pool, s3)
+
+
+@pytest.mark.anyio
+async def test_storage_failure_mid_batch_creates_and_enqueues_nothing(
+    in_memory_session_factory, bucket
+):
+    # an error must mean no file got through, so uploading again is safe
+    pool = AsyncMock()
+
+    with pytest.raises(EndpointConnectionError):
+        await _upload_three(in_memory_session_factory, pool, _FakeS3(fail_on_put=3))
+
+    assert await _job_rows(in_memory_session_factory) == []
+    pool.enqueue_job.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_failed_insert_enqueues_nothing_and_leaves_images_to_the_cron(
+    in_memory_session_factory, bucket, monkeypatch
+):
+    monkeypatch.setattr(extraction, "create_jobs", AsyncMock(side_effect=_db_down()))
+    pool = AsyncMock()
+
+    with pytest.raises(OperationalError):
+        await _upload_three(in_memory_session_factory, pool, bucket)
+
+    pool.enqueue_job.assert_not_awaited()
+    # the commit may have landed despite the error: deleting here could lose live images
+    assert len(bucket.objects) == 3
+
+
+@pytest.mark.anyio
+async def test_batch_is_committed_before_anything_is_enqueued(
+    in_memory_session_factory, bucket
+):
+    # a worker that picks a job up before its row exists would fail it
+    visible = []
+
+    async def enqueue(*_args, **_kwargs):
+        visible.append(len(await _job_rows(in_memory_session_factory)))
+
+    pool = AsyncMock()
+    pool.enqueue_job.side_effect = enqueue
+
+    await _upload_three(in_memory_session_factory, pool, bucket)
+
+    assert visible == [3, 3, 3]
+
+
+@pytest.mark.parametrize(
+    "exc", [RedisConnectionError, RedisTimeoutError, RedisOutOfMemoryError]
+)
+@pytest.mark.anyio
+async def test_failed_enqueue_still_reports_every_committed_job(
+    in_memory_session_factory, bucket, caplog, exc
+):
+    # failing the request here would make the client upload the batch again
+    pool = AsyncMock()
+    pool.enqueue_job.side_effect = [AsyncMock(), exc("redis"), AsyncMock()]
+
+    with caplog.at_level(logging.WARNING, logger=extraction.__name__):
+        response = await _upload_three(in_memory_session_factory, pool, bucket)
+
+    rows = await _job_rows(in_memory_session_factory)
+    assert [j.job_id for j in response.jobs] == [r.id for r in rows]
+    assert len(rows) == 3
+    # one failure must not stop the rest
+    assert pool.enqueue_job.await_count == 3
+    assert f"Job {response.jobs[1].job_id} was created but not enqueued" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_a_bug_while_enqueueing_is_not_swallowed(
+    in_memory_session_factory, bucket
+):
+    pool = AsyncMock()
+    pool.enqueue_job.side_effect = TypeError("bad argument")
+
+    with pytest.raises(TypeError):
+        await _upload_three(in_memory_session_factory, pool, bucket)

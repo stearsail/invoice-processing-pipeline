@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from datetime import UTC, datetime
 
 from sqlmodel.ext.asyncio.session import AsyncSession
@@ -8,11 +9,11 @@ from invoice_pipeline.schema import Invoice
 PENDING_STATUSES = ("pending", "retrying")
 
 
-async def create_job(session: AsyncSession, file_key: str) -> Job:
-    job = Job(file_key=file_key)
-    session.add(job)
+async def create_jobs(session: AsyncSession, file_keys: list[str]) -> list[Job]:
+    jobs = [Job(file_key=key) for key in file_keys]
+    session.add_all(jobs)
     await session.commit()
-    return job
+    return jobs
 
 
 async def update_job(
@@ -170,8 +171,12 @@ async def query_resolved_ledger(
     return [(job, extraction, entry) for job, extraction, entry in results]
 
 
-async def query_pending_jobs(session: AsyncSession) -> list[Job]:
+async def query_pending_jobs(
+    session: AsyncSession, created_before: datetime | None = None
+) -> list[Job]:
     statement = select(Job).where(Job.status.in_(PENDING_STATUSES))
+    if created_before is not None:
+        statement = statement.where(Job.created_at < created_before)
     results = await session.exec(statement)
     return results.all()
 
@@ -190,6 +195,12 @@ async def mark_job_orphaned(session: AsyncSession, job_id: int, error: str) -> b
 
 async def query_errored_jobs(session: AsyncSession) -> list[Job]:
     statement = select(Job).where(Job.status == "error")
+    results = await session.exec(statement)
+    return results.all()
+
+
+async def query_file_keys(session: AsyncSession, keys: set[str]) -> Sequence[str]:
+    statement = select(Job.file_key).where(Job.file_key.in_(list(keys)))
     results = await session.exec(statement)
     return results.all()
 
