@@ -93,23 +93,36 @@ export const BLANK_INVOICE = {
   confidence_notes: [],
 }
 
+// API nulls become the blank's '' so every input stays controlled
+function fillBlanks(blank, values) {
+  return Object.fromEntries(
+    Object.entries(blank).map(([key, fallback]) => [key, values?.[key] ?? fallback])
+  )
+}
+
+// names the party the backend would reject: details without the required name
+export function partyMissingName(form) {
+  const parties = isReceipt(form.document_type) ? ['vendor'] : ['vendor', 'customer']
+  return parties.find(
+    (key) =>
+      form[key].name.trim() === '' &&
+      Object.values(form[key]).some((value) => value.trim() !== '')
+  )
+}
+
 export function toFormInvoice(invoiceData) {
   if (!invoiceData) return BLANK_INVOICE
   return {
     document_type: invoiceData.document_type ?? 'invoice',
-    vendor: invoiceData.vendor
-      ? { ...BLANK_PARTY, ...invoiceData.vendor }
-      : { ...BLANK_PARTY },
-    customer: invoiceData.customer
-      ? { ...BLANK_PARTY, ...invoiceData.customer }
-      : { ...BLANK_PARTY },
+    vendor: fillBlanks(BLANK_PARTY, invoiceData.vendor),
+    customer: fillBlanks(BLANK_PARTY, invoiceData.customer),
     invoice_number: invoiceData.invoice_number ?? '',
     issue_date: invoiceData.issue_date ?? '',
     due_date: invoiceData.due_date ?? '',
     currency: invoiceData.currency ?? '',
     line_items:
       invoiceData.line_items && invoiceData.line_items.length > 0
-        ? invoiceData.line_items.map((line) => ({ ...BLANK_LINE_ITEM, ...line }))
+        ? invoiceData.line_items.map((line) => fillBlanks(BLANK_LINE_ITEM, line))
         : [{ ...BLANK_LINE_ITEM }],
     grand_total: invoiceData.grand_total ?? '',
     subtotal: invoiceData.subtotal ?? '',

@@ -12,6 +12,7 @@ import {
   BLANK_LINE_ITEM,
   lineItemHasData,
   isReceipt,
+  partyMissingName,
   startingInvoice,
   toReviewInfo,
 } from '../lib/invoiceForm'
@@ -52,7 +53,7 @@ function toPayload(form) {
     due_date: receipt ? null : blankToNull(form.due_date),
     currency: form.currency.toUpperCase(),
     line_items: form.line_items
-      .filter((line) => line.description.trim() !== '' && !line.marked)
+      .filter((line) => lineItemHasData(line) && !line.marked)
       .map((line) => ({
         description: blankToNull(line.description),
         unit_price: blankToNull(line.unit_price),
@@ -96,6 +97,7 @@ function JobEditPageInner() {
   const [submitting, setSubmitting] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [reviewInfo, setReviewInfo] = useState(null)
+  const [approved, setApproved] = useState(false)
   const receipt = isReceipt(form?.document_type)
 
   useEffect(() => {
@@ -104,6 +106,7 @@ function JobEditPageInner() {
         const item = await getJobDetail(jobId)
         setForm(startingInvoice(item))
         setReviewInfo(toReviewInfo(item))
+        setApproved(item.ledger_entry != null)
       } catch (err) {
         if (err.status === 404) {
           setForm(false)
@@ -170,11 +173,18 @@ function JobEditPageInner() {
 
   async function handleSubmit(event) {
     event.preventDefault()
+    if (submitting || deleting) return
+    const nameless = partyMissingName(form)
+    if (nameless) {
+      setActionError(`The ${nameless} has details but no name. Add a name or clear its fields.`)
+      return
+    }
     setSubmitting(true)
     setActionError(null)
     try {
       await submitJobEdit(jobId, toPayload(form))
-      await goToNextReviewItem()
+      if (approved) navigate(`/job/${jobId}`)
+      else await goToNextReviewItem()
     } catch (err) {
       setActionError(err.message)
       setSubmitting(false)
@@ -187,7 +197,8 @@ function JobEditPageInner() {
     setActionError(null)
     try {
       await deleteJob(jobId)
-      await goToNextReviewItem()
+      if (approved) navigate('/ledger')
+      else await goToNextReviewItem()
     } catch (err) {
       setActionError(err.message)
       setDeleting(false)
@@ -400,6 +411,9 @@ function JobEditPageInner() {
               label="Currency"
               value={form.currency}
               onChange={(e) => updateField('currency', e.target.value)}
+              required
+              pattern="[A-Za-z]{3}"
+              title="A three-letter currency code, e.g. EUR"
             />
             <Field
               label="Subtotal"
@@ -432,26 +446,30 @@ function JobEditPageInner() {
             />
           </div>
 
-          {actionError && <p className="text-sm text-red-400">{actionError}</p>}
+          {actionError && (
+            <p role="alert" className="text-sm whitespace-pre-line text-red-400">
+              {actionError}
+            </p>
+          )}
           <div className='flex items-center gap-3 mt-5'>
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || deleting}
               className="cursor-pointer rounded bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
             >
               {submitting ? 'Saving…' : 'Save'}
             </button>
             <button
               type="button"
-              disabled={submitting}
-              onClick={() => navigate('/review')}
+              disabled={submitting || deleting}
+              onClick={() => navigate(approved ? `/job/${jobId}` : '/review')}
               className="cursor-pointer rounded border border-edge-strong px-4 py-2 text-sm font-medium text-body hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-40"
             >
               Cancel
             </button>
             <button
               type="button"
-              disabled={deleting}
+              disabled={submitting || deleting}
               onClick={handleDelete}
               className="ml-auto cursor-pointer rounded bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40"
             >
