@@ -11,6 +11,7 @@ export default function ReviewQueuePage() {
   async function load() {
     try {
       setItems(await getReviewQueue())
+      setError(null)
     } catch (err) {
       setError(err.message)
     }
@@ -40,7 +41,8 @@ export default function ReviewQueuePage() {
         </button>
       </div>
 
-      {error && <p className="text-sm text-red-400">{error}</p>}
+      {error && <p className="mb-4 text-sm text-red-400">{error}</p>}
+      {!items && !error && <p className="text-sm text-muted">Loading…</p>}
       {pageItems && (
         <>
           <JobTable

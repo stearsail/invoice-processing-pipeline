@@ -11,6 +11,7 @@ export default function FullLedgerPage() {
   async function load() {
     try {
       setItems(await getResolvedLedger())
+      setError(null)
     } catch (err) {
       setError(err.message)
     }
@@ -40,7 +41,8 @@ export default function FullLedgerPage() {
         </button>
       </div>
 
-      {error && <p className="text-sm text-red-400">{error}</p>}
+      {error && <p className="mb-4 text-sm text-red-400">{error}</p>}
+      {!items && !error && <p className="text-sm text-muted">Loading…</p>}
       {pageItems && (
         <>
           <JobTable

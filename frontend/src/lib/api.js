@@ -1,14 +1,33 @@
 const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8001'
 
+// FastAPI sends a string for our own errors and a list for validation errors
+function describeDetail(detail) {
+  if (typeof detail === 'string') return detail
+  if (!Array.isArray(detail)) return null
+  return detail
+    .map(({ loc = [], msg }) => {
+      const field = loc
+        .filter((part) => part !== 'body')
+        .map((part) => (typeof part === 'number' ? `#${part + 1}` : part.replaceAll('_', ' ')))
+        .join(' ')
+      return field ? `${field}: ${msg}` : msg
+    })
+    .join('\n')
+}
+
 async function request(path, options) {
-  const response = await fetch(`${API_BASE}${path}`, options)
+  let response
+  try {
+    response = await fetch(`${API_BASE}${path}`, options)
+  } catch {
+    // no error.status: the request may or may not have been processed
+    throw new Error('Could not get a response from the server.')
+  }
   if (!response.ok) {
     const text = await response.text()
     let message = text
     try {
-      // FastAPI errors are {"detail": "..."}; show the message, not raw JSON
-      const detail = JSON.parse(text).detail
-      if (typeof detail === 'string') message = detail
+      message = describeDetail(JSON.parse(text).detail) ?? text
     } catch {
       // not JSON: keep the raw body
     }
