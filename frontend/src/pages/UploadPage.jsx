@@ -14,6 +14,10 @@ import Pagination from '../components/Pagination'
 const ERRORED_PAGE_SIZE = 20
 // keep in sync with the formats _check_content accepts in api/routers/extraction.py
 const ALLOWED_TYPES = ['image/png', 'image/jpeg']
+// keep in sync with _MAX_UPLOAD_FILES in api/routers/extraction.py
+const MAX_UPLOAD_FILES = 50
+// keep in sync with _MAX_UPLOAD_BYTES in api/routers/extraction.py
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
 const REJECT_REASON_LABELS = {
   unsupported_type: 'unsupported file type',
@@ -34,7 +38,7 @@ function summarizeRejections(rejected) {
     .join(', ')
 }
 
-function summarizeSkipped(skipped) {
+function summarizeWrongTypes(skipped) {
   const counts = {}
   for (const f of skipped) {
     const ext = f.name.includes('.') ? f.name.split('.').pop().toUpperCase() : 'no extension'
@@ -45,6 +49,10 @@ function summarizeSkipped(skipped) {
     .join(', ')
   const noun = skipped.length === 1 ? 'file' : 'files'
   return `Skipped ${skipped.length} ${noun}: only PNG and JPEG are supported (${breakdown}).`
+}
+
+function fileIdentity(file) {
+  return `${file.name}:${file.size}:${file.lastModified}`
 }
 
 function formatSize(bytes) {
@@ -61,97 +69,112 @@ export default function UploadPage() {
   const [erroredJobs, setErroredJobs] = useState(null)
   const [busyJobId, setBusyJobId] = useState(null)
   const [bulkBusy, setBulkBusy] = useState(false)
+  const [uploading, setUploading] = useState(false)
   const [erroredPage, setErroredPage] = useState(1)
+  const [loadError, setLoadError] = useState(null)
   const fileInputRef = useRef(null)
+  const latestLoad = useRef(0)
+  const loadsInFlight = useRef(0)
 
   async function loadJobs() {
+    const load = ++latestLoad.current
+    loadsInFlight.current += 1
     try {
       const [pending, errored] = await Promise.all([
         getPendingJobs(),
         getErroredJobs(),
       ])
+      // a newer load has started: its answer is the fresher one
+      if (load !== latestLoad.current) return
       setPendingJobs(pending)
       setErroredJobs(errored)
+      setLoadError(null)
     } catch (err) {
-      setError(err.message)
+      if (load === latestLoad.current) setLoadError(err.message)
+    } finally {
+      loadsInFlight.current -= 1
     }
   }
 
   useEffect(() => {
     loadJobs()
-    const interval = setInterval(loadJobs, 2000)
+    const interval = setInterval(() => {
+      // don't stack polls on a slow server
+      if (loadsInFlight.current === 0) loadJobs()
+    }, 2000)
     return () => clearInterval(interval)
   }, [])
 
-  async function handleRetry(jobId) {
+  async function runOnJob(action, jobId) {
     setBusyJobId(jobId)
     setError(null)
     try {
-      await retryJob(jobId)
-      await loadJobs()
+      await action(jobId)
     } catch (err) {
       setError(err.message)
-    } finally {
-      setBusyJobId(null)
     }
+    // also after a failure: the server may have changed the job before failing
+    await loadJobs()
+    setBusyJobId(null)
   }
 
-  async function handleDelete(jobId) {
+  function handleDelete(jobId) {
     if (!window.confirm(`Delete job ${jobId}? This cannot be undone.`)) return
-    setBusyJobId(jobId)
-    setError(null)
-    try {
-      await deleteJob(jobId)
-      await loadJobs()
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setBusyJobId(null)
-    }
+    runOnJob(deleteJob, jobId)
   }
 
-  async function handleRetryAll() {
-    if (!erroredJobs || erroredJobs.length === 0) return
+  // one at a time: a burst of requests would exhaust the API's database pool
+  async function runOnAllErrored(action, verb) {
+    const jobs = erroredJobs
     setBulkBusy(true)
     setError(null)
-    try {
-      await Promise.all(erroredJobs.map((item) => retryJob(item.job_id)))
-      await loadJobs()
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setBulkBusy(false)
+    let failed = 0
+    for (const [i, item] of jobs.entries()) {
+      try {
+        await action(item.job_id)
+      } catch (err) {
+        // already retried or deleted elsewhere
+        if (err.status === 404 || err.status === 409) continue
+        failed += 1
+        setError(`Could not ${verb} ${failed} of ${jobs.length} jobs. ${err.message}`)
+        if (!err.status || err.status === 503) {
+          setError(`Stopped after ${i} of ${jobs.length} jobs. ${err.message}`)
+          break
+        }
+      }
     }
+    await loadJobs()
+    setBulkBusy(false)
   }
 
-  async function handleDeleteAll() {
-    if (!erroredJobs || erroredJobs.length === 0) return
+  function handleDeleteAll() {
     if (
       !window.confirm(
         `Delete all ${erroredJobs.length} errored jobs? This cannot be undone.`
       )
     )
       return
-    setBulkBusy(true)
-    setError(null)
-    try {
-      await Promise.all(erroredJobs.map((item) => deleteJob(item.job_id)))
-      await loadJobs()
-    } catch (err) {
-      setError(err.message)
-    } finally {
-      setBulkBusy(false)
-    }
+    runOnAllErrored(deleteJob, 'delete')
   }
 
   function addFiles(fileList) {
     const picked = Array.from(fileList)
-    const allowed = picked.filter((f) => ALLOWED_TYPES.includes(f.type))
-    const skipped = picked.filter((f) => !ALLOWED_TYPES.includes(f.type))
-    setError(skipped.length > 0 ? summarizeSkipped(skipped) : null)
+    const wrongType = picked.filter((f) => !ALLOWED_TYPES.includes(f.type))
+    const images = picked.filter((f) => ALLOWED_TYPES.includes(f.type))
+    const wrongSize = images.filter((f) => f.size === 0 || f.size > MAX_UPLOAD_BYTES)
+    const allowed = images.filter((f) => !wrongSize.includes(f))
+    const notes = []
+    if (wrongType.length > 0) notes.push(summarizeWrongTypes(wrongType))
+    if (wrongSize.length > 0) {
+      const names = wrongSize.map((f) => f.name).join(', ')
+      notes.push(
+        `Skipped files that are empty or over ${formatSize(MAX_UPLOAD_BYTES)}: ${names}.`
+      )
+    }
+    setError(notes.length > 0 ? notes.join('\n') : null)
     setFiles((prev) => {
-      const seen = new Set(prev.map((f) => `${f.name}:${f.size}`))
-      const additions = allowed.filter((f) => !seen.has(`${f.name}:${f.size}`))
+      const seen = new Set(prev.map(fileIdentity))
+      const additions = allowed.filter((f) => !seen.has(fileIdentity(f)))
       return [...prev, ...additions]
     })
     // reset so picking the same file again (after removing it) still fires onChange
@@ -164,20 +187,29 @@ export default function UploadPage() {
 
   async function handleSubmit(event) {
     event.preventDefault()
-    if (files.length === 0) return
+    if (files.length === 0 || tooManyFiles || uploading) return
+    setUploading(true)
     setError(null)
     setRejections([])
     try {
       const result = await uploadImages(files)
       setRejections(result.rejected ?? [])
       setFiles([])
-      loadJobs()
     } catch (err) {
-      setError(err.message)
+      // without a status the jobs may exist: a blind retry would duplicate them
+      setError(
+        err.status
+          ? err.message
+          : `${err.message} The upload may still have gone through: check the pending jobs before trying again.`
+      )
+    } finally {
+      setUploading(false)
     }
+    loadJobs()
   }
 
   const totalSize = files.reduce((sum, f) => sum + f.size, 0)
+  const tooManyFiles = files.length > MAX_UPLOAD_FILES
 
   const erroredTotalPages = erroredJobs
     ? Math.max(1, Math.ceil(erroredJobs.length / ERRORED_PAGE_SIZE))
@@ -207,8 +239,9 @@ export default function UploadPage() {
         <div className="flex items-center gap-3">
           <button
             type="button"
+            disabled={uploading}
             onClick={() => fileInputRef.current?.click()}
-            className="flex cursor-pointer items-center gap-2 rounded border border-edge-strong bg-surface-hover px-4 py-2 text-sm font-medium text-body hover:bg-elevated"
+            className="flex cursor-pointer items-center gap-2 rounded border border-edge-strong bg-surface-hover px-4 py-2 text-sm font-medium text-body hover:bg-elevated disabled:cursor-not-allowed disabled:opacity-40"
           >
             <svg
               className="h-4 w-4"
@@ -223,14 +256,16 @@ export default function UploadPage() {
                 strokeLinejoin="round"
               />
             </svg>
-            Add file
+            Add files
           </button>
           <button
             type="submit"
-            disabled={files.length === 0}
+            disabled={files.length === 0 || tooManyFiles || uploading}
             className="cursor-pointer rounded bg-accent px-4 py-2 text-sm font-medium text-white hover:bg-accent-hover disabled:cursor-not-allowed disabled:opacity-40"
           >
-            Submit{files.length > 0 ? ` ${files.length}` : ''} for processing
+            {uploading
+              ? 'Uploading…'
+              : `Submit${files.length > 0 ? ` ${files.length}` : ''} for processing`}
           </button>
         </div>
 
@@ -242,12 +277,19 @@ export default function UploadPage() {
               </span>
               <button
                 type="button"
+                disabled={uploading}
                 onClick={() => setFiles([])}
-                className="cursor-pointer text-xs font-medium text-red-400 hover:underline"
+                className="cursor-pointer text-xs font-medium text-red-400 hover:underline disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Clear all
               </button>
             </div>
+            {tooManyFiles && (
+              <p role="alert" className="border-b border-edge px-3 py-2 text-sm text-red-400">
+                Too many files: the maximum is {MAX_UPLOAD_FILES} per upload. Remove{' '}
+                {files.length - MAX_UPLOAD_FILES} to continue.
+              </p>
+            )}
             <div className="flex max-h-64 flex-wrap gap-2 overflow-y-auto p-3">
               {files.map((file, i) => (
                 <span
@@ -257,9 +299,10 @@ export default function UploadPage() {
                   <span className="truncate text-body">{file.name}</span>
                   <button
                     type="button"
+                    disabled={uploading}
                     onClick={() => removeFile(i)}
                     aria-label={`Remove ${file.name}`}
-                    className="shrink-0 cursor-pointer rounded-full p-0.5 text-muted hover:bg-elevated hover:text-red-400"
+                    className="shrink-0 cursor-pointer rounded-full p-0.5 text-muted hover:bg-elevated hover:text-red-400 disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     <svg
                       className="h-3.5 w-3.5"
@@ -279,7 +322,14 @@ export default function UploadPage() {
       </form>
 
       {error && (
-        <p className="mt-4 text-sm whitespace-pre-line text-red-400">{error}</p>
+        <p role="alert" className="mt-4 text-sm whitespace-pre-line text-red-400">
+          {error}
+        </p>
+      )}
+      {loadError && (
+        <p role="status" className="mt-4 text-sm text-amber-400">
+          The job lists may be out of date. {loadError}
+        </p>
       )}
 
       {rejections.length > 0 && (
@@ -287,7 +337,7 @@ export default function UploadPage() {
           <div className="flex items-start justify-between gap-3">
             <p className="text-amber-400">
               Skipped {rejections.length} file{rejections.length !== 1 ? 's' : ''}:{' '}
-              {summarizeRejections(rejections)}. The rest were queued.
+              {summarizeRejections(rejections)}. The rest were accepted.
             </p>
             <button
               type="button"
@@ -343,15 +393,15 @@ export default function UploadPage() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              disabled={bulkBusy}
-              onClick={handleRetryAll}
+              disabled={busyJobId !== null || bulkBusy}
+              onClick={() => runOnAllErrored(retryJob, 'retry')}
               className="cursor-pointer rounded border border-accent px-2 py-1 text-xs font-medium text-accent hover:bg-accent/10 disabled:cursor-not-allowed disabled:opacity-40"
             >
               {bulkBusy ? 'Working…' : 'Retry all'}
             </button>
             <button
               type="button"
-              disabled={bulkBusy}
+              disabled={busyJobId !== null || bulkBusy}
               onClick={handleDeleteAll}
               className="cursor-pointer rounded bg-red-600 px-2 py-1 text-xs font-medium text-white hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40"
             >
@@ -389,15 +439,15 @@ export default function UploadPage() {
                 </span>
                 <button
                   type="button"
-                  disabled={busyJobId === item.job_id || bulkBusy}
-                  onClick={() => handleRetry(item.job_id)}
+                  disabled={busyJobId !== null || bulkBusy}
+                  onClick={() => runOnJob(retryJob, item.job_id)}
                   className="cursor-pointer rounded border border-accent px-2 py-1 text-xs font-medium text-accent hover:bg-accent/10 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   Retry
                 </button>
                 <button
                   type="button"
-                  disabled={busyJobId === item.job_id || bulkBusy}
+                  disabled={busyJobId !== null || bulkBusy}
                   onClick={() => handleDelete(item.job_id)}
                   className="cursor-pointer rounded bg-red-600 px-2 py-1 text-xs font-medium text-white hover:bg-red-500 disabled:cursor-not-allowed disabled:opacity-40"
                 >
