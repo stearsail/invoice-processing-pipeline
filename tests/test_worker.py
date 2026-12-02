@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
 
 import anthropic
@@ -19,7 +20,7 @@ from invoice_pipeline import config
 from invoice_pipeline.api.routers.ledger import retry_job
 from invoice_pipeline.db.models import Extraction
 from invoice_pipeline.db.operations import (
-    create_job,
+    create_jobs,
     query_job,
     update_job,
     write_extractions,
@@ -44,9 +45,17 @@ async def in_memory_session_factory(monkeypatch):
     await engine.dispose()
 
 
-async def _make_job(in_memory_session_factory, file_key: str = "a1b2c3d4.png"):
+async def _make_job(
+    in_memory_session_factory,
+    file_key: str = "a1b2c3d4.png",
+    age: timedelta = timedelta(days=1),
+):
+    # old by default, so the reaper's grace period doesn't hide the job
     async with in_memory_session_factory() as session:
-        return await create_job(session, file_key=file_key)
+        [job] = await create_jobs(session, [file_key])
+        job.created_at = datetime.now(UTC) - age
+        await session.commit()
+        return job
 
 
 # stands in for the client startup() puts in the worker-wide ctx
@@ -430,6 +439,46 @@ async def test_reaped_job_can_be_retried_from_the_ledger(
     )
 
 
+@pytest.mark.anyio
+async def test_reaper_leaves_a_job_that_may_not_be_enqueued_yet(
+    in_memory_session_factory, monkeypatch
+):
+    # upload commits the whole batch before it enqueues the first job
+    fresh = await _make_job(in_memory_session_factory, age=timedelta(0))
+    old = await _make_job(
+        in_memory_session_factory, age=config.JOB_REAPER_GRACE + timedelta(seconds=30)
+    )
+    asked = _fake_arq(monkeypatch, {})
+
+    assert await worker.reap_orphaned_jobs(_CTX) == 1
+
+    assert asked == [arq_job_id(old.id)]
+    assert await _status_of(in_memory_session_factory, fresh.id) == "pending"
+    assert await _status_of(in_memory_session_factory, old.id) == "error"
+
+
+@pytest.mark.anyio
+async def test_reaper_passes_an_aware_cutoff_of_now_minus_the_grace(
+    in_memory_session_factory, monkeypatch
+):
+    query = AsyncMock(return_value=[])
+    monkeypatch.setattr(worker, "query_pending_jobs", query)
+
+    before = datetime.now(UTC)
+    await worker.reap_orphaned_jobs(_CTX, grace=timedelta(minutes=7))
+    after = datetime.now(UTC)
+
+    cutoff = query.await_args.kwargs["created_before"]
+    # SQLite drops timezones, so only this check sees a naive cutoff
+    assert cutoff.utcoffset() == timedelta(0)
+    assert before <= cutoff + timedelta(minutes=7) <= after
+
+
+def test_reaper_grace_is_short_enough_to_keep_stuck_jobs_retryable():
+    # a job that was never queued can't be retried until it is reaped
+    assert timedelta(seconds=30) <= config.JOB_REAPER_GRACE <= timedelta(minutes=10)
+
+
 def test_worker_settings_schedule_the_reaper_at_startup():
     reapers = [
         c
@@ -725,3 +774,200 @@ def test_worker_settings_register_the_lifecycle_hooks_not_as_jobs():
     assert worker.WorkerSettings.on_startup is worker.startup
     assert worker.WorkerSettings.on_shutdown is worker.shutdown
     assert worker.WorkerSettings.functions == [worker.process_job]
+
+
+def _listing(monkeypatch, *batches: set[str]) -> dict:
+    # the bucket's old uploads, one set per page; records what the cleanup asked for
+    seen = {}
+
+    async def fake_list(s3_client, cutoff):
+        seen["s3_client"] = s3_client
+        seen["cutoff"] = cutoff
+        for batch in batches:
+            yield set(batch)
+
+    monkeypatch.setattr(worker, "list_uploads_s3", fake_list)
+    return seen
+
+
+@pytest.fixture
+def deleted(monkeypatch):
+    # returns the keys that failed to delete; none by default
+    delete = AsyncMock(return_value=[])
+    monkeypatch.setattr(worker, "delete_uploads_s3", delete)
+    return delete
+
+
+def _deleted_keys(delete: AsyncMock) -> set[str]:
+    return {key for call in delete.await_args_list for key in call.args[1]}
+
+
+@pytest.mark.anyio
+async def test_cleanup_deletes_only_uploads_no_job_points_at(
+    in_memory_session_factory, monkeypatch, deleted
+):
+    await _make_job(in_memory_session_factory, "uploads/has-a-job.png")
+    _listing(
+        monkeypatch,
+        {"uploads/has-a-job.png", "uploads/orphan-1.png", "uploads/orphan-2.png"},
+    )
+
+    count = await worker.cleanup_orphaned_uploads({"s3_client": _S3})
+
+    # an old object that still has a job is a live image, not clutter
+    assert _deleted_keys(deleted) == {"uploads/orphan-1.png", "uploads/orphan-2.png"}
+    assert count == 2
+
+
+@pytest.mark.anyio
+async def test_cleanup_keeps_images_of_failed_jobs(
+    in_memory_session_factory, monkeypatch, deleted
+):
+    # an errored job can be retried, and the retry needs its image
+    job = await _make_job(in_memory_session_factory, "uploads/failed.png")
+    async with in_memory_session_factory() as session:
+        await update_job(session, job.id, "error", 3, "boom")
+    _listing(monkeypatch, {"uploads/failed.png"})
+
+    assert await worker.cleanup_orphaned_uploads({"s3_client": _S3}) == 0
+    assert _deleted_keys(deleted) == set()
+
+
+@pytest.mark.anyio
+async def test_cleanup_counts_orphans_across_every_batch(
+    in_memory_session_factory, monkeypatch, deleted
+):
+    await _make_job(in_memory_session_factory, "uploads/kept.png")
+    _listing(
+        monkeypatch,
+        {"uploads/o1.png", "uploads/kept.png"},
+        {"uploads/o2.png", "uploads/o3.png"},
+    )
+
+    count = await worker.cleanup_orphaned_uploads({"s3_client": _S3})
+
+    assert count == 3
+    assert _deleted_keys(deleted) == {
+        "uploads/o1.png",
+        "uploads/o2.png",
+        "uploads/o3.png",
+    }
+
+
+@pytest.mark.anyio
+async def test_cleanup_with_nothing_old_deletes_nothing_and_still_reports(
+    in_memory_session_factory, monkeypatch, deleted, caplog
+):
+    _listing(monkeypatch)
+
+    with caplog.at_level(logging.INFO, logger=worker.logger.name):
+        count = await worker.cleanup_orphaned_uploads({"s3_client": _S3})
+
+    assert count == 0
+    deleted.assert_not_awaited()
+    # a quiet run still leaves a line proving the cron fired
+    assert "Total successful S3 Object deletions: 0" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_cleanup_counts_failed_deletes_separately_across_batches(
+    in_memory_session_factory, monkeypatch, deleted, caplog
+):
+    _listing(monkeypatch, {"uploads/o1.png", "uploads/o2.png"}, {"uploads/o3.png"})
+    deleted.side_effect = lambda _client, keys: [
+        k for k in keys if k == "uploads/o1.png"
+    ]
+
+    with caplog.at_level(logging.INFO, logger=worker.logger.name):
+        count = await worker.cleanup_orphaned_uploads({"s3_client": _S3})
+
+    assert count == 2
+    assert "Total successful S3 Object deletions: 2" in caplog.text
+    assert "Total failed S3 Object deletions: 1" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_cleanup_releases_the_db_session_before_deleting(
+    in_memory_session_factory, monkeypatch, deleted
+):
+    # a slow S3 request must not hold a pooled connection
+    _listing(monkeypatch, {"uploads/orphan.png"})
+    open_sessions = []
+
+    class _Tracked:
+        async def __aenter__(self):
+            self.session = in_memory_session_factory()
+            open_sessions.append(self)
+            return self.session
+
+        async def __aexit__(self, *exc):
+            open_sessions.remove(self)
+            await self.session.close()
+
+    async def delete(_client, _keys):
+        assert open_sessions == []
+        return []
+
+    monkeypatch.setattr(worker, "session_factory", _Tracked)
+    deleted.side_effect = delete
+
+    assert await worker.cleanup_orphaned_uploads({"s3_client": _S3}) == 1
+
+
+@pytest.mark.anyio
+async def test_startup_configures_logging(monkeypatch):
+    # arq only configures its own logger: without this, our INFO lines are dropped
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    monkeypatch.setattr(worker, "build_s3_client", lambda *a, **k: _FakeClientContext())
+    calls = []
+    monkeypatch.setattr(worker, "setup_logging", lambda: calls.append(1))
+    ctx = {}
+
+    await worker.startup(ctx)
+    await worker.shutdown(ctx)
+
+    assert calls == [1]
+
+
+@pytest.mark.anyio
+async def test_cleanup_lists_and_deletes_with_the_worker_client(
+    in_memory_session_factory, monkeypatch, deleted
+):
+    seen = _listing(monkeypatch, {"uploads/orphan.png"})
+
+    await worker.cleanup_orphaned_uploads({"s3_client": _S3})
+
+    assert seen["s3_client"] is _S3
+    deleted.assert_awaited_once_with(_S3, ["uploads/orphan.png"])
+
+
+@pytest.mark.anyio
+async def test_cleanup_cutoff_is_now_minus_the_configured_grace(
+    in_memory_session_factory, monkeypatch, deleted
+):
+    seen = _listing(monkeypatch)
+
+    before = datetime.now(UTC)
+    await worker.cleanup_orphaned_uploads({"s3_client": _S3})
+    after = datetime.now(UTC)
+
+    grace = config.ORPHAN_UPLOAD_GRACE
+    assert before - grace <= seen["cutoff"] <= after - grace
+    # S3's LastModified is timezone-aware; a naive cutoff raises TypeError on compare
+    assert seen["cutoff"].tzinfo is not None
+
+
+def test_orphan_grace_outlasts_an_upload_request():
+    # anything shorter risks deleting an image whose job row is about to commit
+    assert config.ORPHAN_UPLOAD_GRACE >= timedelta(minutes=10)
+
+
+def test_worker_settings_schedule_the_upload_cleanup_but_not_at_startup():
+    cleanups = [
+        c
+        for c in worker.WorkerSettings.cron_jobs
+        if c.coroutine is worker.cleanup_orphaned_uploads
+    ]
+    assert len(cleanups) == 1
+    # a delete pass on every worker restart is not what a nightly job is for
+    assert cleanups[0].run_at_startup is False

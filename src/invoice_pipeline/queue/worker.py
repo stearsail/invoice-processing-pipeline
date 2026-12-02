@@ -1,14 +1,20 @@
 import asyncio
 from contextlib import AsyncExitStack
+from datetime import UTC, datetime, timedelta
 
 import aioboto3
 from arq import Retry, cron
 from arq.connections import RedisSettings
 from arq.jobs import Job as ArqJob, JobStatus
 from sqlalchemy.exc import OperationalError
+from invoice_pipeline.logging_config import setup_logging
 from invoice_pipeline.storage.client import build_s3_client
 from types_aiobotocore_s3 import S3Client
-from invoice_pipeline.storage.operations import get_upload_s3
+from invoice_pipeline.storage.operations import (
+    delete_uploads_s3,
+    get_upload_s3,
+    list_uploads_s3,
+)
 from invoice_pipeline.workflow.error_categories import categorize_error
 from invoice_pipeline import config
 import logging
@@ -17,6 +23,7 @@ from invoice_pipeline.db.engine import session_factory
 from invoice_pipeline.db.operations import (
     mark_job_orphaned,
     query_extractions,
+    query_file_keys,
     query_pending_jobs,
     update_job,
 )
@@ -28,7 +35,6 @@ from invoice_pipeline.config import (
 from invoice_pipeline.queue.jobs import arq_job_id
 
 logger = logging.getLogger(__name__)
-
 ORPHANED_ERROR = "orphaned: no queued, deferred or running worker job"
 
 
@@ -120,10 +126,11 @@ async def process_job(ctx, job_id, key):
     )
 
 
-async def reap_orphaned_jobs(ctx) -> int:
+async def reap_orphaned_jobs(ctx, grace: timedelta = config.JOB_REAPER_GRACE) -> int:
+    cutoff = datetime.now(UTC) - grace
     reaped = 0
     async with session_factory() as session:
-        for job in await query_pending_jobs(session):
+        for job in await query_pending_jobs(session, created_before=cutoff):
             job_id, previous_status = job.id, job.status
             status = await ArqJob(arq_job_id(job_id), ctx["redis"]).status()
             if status == JobStatus.not_found:
@@ -140,7 +147,27 @@ async def reap_orphaned_jobs(ctx) -> int:
     return reaped
 
 
+async def cleanup_orphaned_uploads(
+    ctx, grace: timedelta = config.ORPHAN_UPLOAD_GRACE
+) -> int:
+    cutoff = datetime.now(UTC) - grace
+    total_deleted = 0
+    total_failed = 0
+    async for keys in list_uploads_s3(ctx["s3_client"], cutoff):
+        async with session_factory() as session:
+            known_keys = await query_file_keys(session, keys)
+        orphans = keys - set(known_keys)
+        failed_keys = await delete_uploads_s3(ctx["s3_client"], list(orphans))
+        deleted = len(orphans) - len(failed_keys)
+        total_deleted += deleted
+        total_failed += len(failed_keys)
+    logger.info("Total successful S3 Object deletions: %s", total_deleted)
+    logger.info("Total failed S3 Object deletions: %s", total_failed)
+    return total_deleted
+
+
 async def startup(ctx):
+    setup_logging()
     config.get_s3_bucket()  # fail at boot, not at the first job
     stack = AsyncExitStack()
     session = aioboto3.Session()
@@ -161,7 +188,8 @@ class WorkerSettings:
     on_shutdown = shutdown
     functions = [process_job]
     cron_jobs = [
-        cron(reap_orphaned_jobs, minute=set(range(0, 60, 5)), run_at_startup=True)
+        cron(reap_orphaned_jobs, minute=set(range(0, 60, 5)), run_at_startup=True),
+        cron(cleanup_orphaned_uploads, hour=3, minute=0, run_at_startup=False),
     ]
     max_tries = 3
     keep_result = 0

@@ -1,3 +1,4 @@
+from datetime import timedelta
 import os
 from pathlib import Path
 from dotenv import load_dotenv
@@ -41,3 +42,5 @@ def get_s3_bucket() -> str:
 
 
 IMAGE_URL_EXPIRES_S = 600
+ORPHAN_UPLOAD_GRACE = timedelta(hours=1)
+JOB_REAPER_GRACE = timedelta(minutes=2)
