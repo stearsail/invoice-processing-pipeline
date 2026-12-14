@@ -1,3 +1,4 @@
+import json
 import logging
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock
@@ -166,6 +167,66 @@ async def test_specialist_sends_wire_schema_via_response_format():
         },
     }
     assert "extra_body" not in kwargs
+
+
+def _chat_completion(content: str) -> dict:
+    return {
+        "id": "chatcmpl-test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": "test-model",
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": content},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+
+
+def _specialist_over_http(http_client: httpx.AsyncClient) -> SpecialistExtractor:
+    # the module's own (Langfuse-wrapped) client, so the wrapper runs; only the network is fake
+    extractor = SpecialistExtractor(
+        "http://vllm.test/v1", "key", "test-model", timeout=30
+    )
+    extractor._client = extractors.AsyncOpenAI(
+        base_url="http://vllm.test/v1",
+        api_key="key",
+        max_retries=0,
+        http_client=http_client,
+    )
+    return extractor
+
+
+@pytest.mark.anyio
+async def test_traced_specialist_parses_and_keeps_the_span_name_out_of_the_request():
+    invoice = _invoice()
+    bodies = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=_chat_completion(invoice.model_dump_json()))
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        result = await _specialist_over_http(http).extract_invoice(b"image-bytes")
+
+    assert result.invoice == invoice
+    # `name` labels the Langfuse span; without the wrapper, create() rejects it
+    assert "name" not in bodies[0]
+    assert bodies[0]["model"] == "test-model"
+
+
+@pytest.mark.anyio
+async def test_traced_specialist_connection_failure_stays_retryable():
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("connection refused", request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(refuse)) as http:
+        # the wrapper must re-raise the SDK's own error, or arq stops retrying
+        with pytest.raises(openai.APIConnectionError):
+            await _specialist_over_http(http).extract_invoice(b"image-bytes")
 
 
 @pytest.mark.anyio

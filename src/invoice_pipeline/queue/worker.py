@@ -6,7 +6,7 @@ import aioboto3
 from arq import Retry, cron
 from arq.connections import RedisSettings
 from arq.jobs import Job as ArqJob, JobStatus
-from langfuse import get_client
+from langfuse import get_client, propagate_attributes
 from sqlalchemy.exc import OperationalError
 from invoice_pipeline.logging_config import setup_logging
 from invoice_pipeline.storage.client import build_s3_client
@@ -90,8 +90,17 @@ async def process_job(ctx, job_id, key):
                 error=error,
             )
             return
-        async with asyncio.timeout(EXTRACTION_DEADLINE_S):
-            result = await _run_extraction_job(ctx["s3_client"], job_id, key)
+        with (
+            get_client().start_as_current_observation(
+                as_type="span", name="extraction_process_job"
+            ) as span,
+            propagate_attributes(
+                session_id=str(job_id), metadata={"attempt": ctx["job_try"]}
+            ),
+        ):
+            async with asyncio.timeout(EXTRACTION_DEADLINE_S):
+                result = await _run_extraction_job(ctx["s3_client"], job_id, key)
+                span.update(output=result.status)
     except Exception as e:
         if (
             ctx["job_try"] < WorkerSettings.max_tries

@@ -8,7 +8,7 @@ from invoice_pipeline.workflow.error_categories import categorize_error
 from invoice_pipeline.workflow.images import encode_image_b64
 from invoice_pipeline.schema import Invoice, WireInvoice
 from langchain_anthropic import ChatAnthropic
-from openai import AsyncOpenAI
+from langfuse.openai import AsyncOpenAI
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +48,7 @@ class SpecialistExtractor:
         try:
             img_b64, mime_type = await asyncio.to_thread(encode_image_b64, img)
             response = await self._client.chat.completions.create(
+                name="specialist",
                 model=self._model_name,
                 messages=[
                     {
