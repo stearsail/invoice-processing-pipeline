@@ -769,6 +769,52 @@ async def test_startup_refuses_to_boot_without_a_bucket(monkeypatch):
         await worker.startup({})
 
 
+class _FakeLangfuse:
+    def __init__(self, error: Exception | None = None):
+        self.shutdowns = 0
+        self._error = error
+
+    def shutdown(self):
+        self.shutdowns += 1
+        if self._error is not None:
+            raise self._error
+
+
+@pytest.mark.anyio
+async def test_langfuse_shuts_down_on_worker_shutdown_not_startup(monkeypatch):
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    monkeypatch.setattr(worker, "build_s3_client", lambda *a, **k: _FakeClientContext())
+    langfuse = _FakeLangfuse()
+    monkeypatch.setattr(worker, "get_client", lambda: langfuse)
+    ctx = {}
+
+    await worker.startup(ctx)
+
+    # a shutdown here would silently stop tracing for the worker's whole life
+    assert langfuse.shutdowns == 0
+
+    await worker.shutdown(ctx)
+
+    assert langfuse.shutdowns == 1
+
+
+@pytest.mark.anyio
+async def test_s3_client_still_closes_when_langfuse_shutdown_fails(monkeypatch):
+    monkeypatch.setenv("S3_BUCKET", "test-bucket")
+    s3 = _FakeClientContext()
+    monkeypatch.setattr(worker, "build_s3_client", lambda *a, **k: s3)
+    failing = _FakeLangfuse(error=RuntimeError("export failed"))
+    monkeypatch.setattr(worker, "get_client", lambda: failing)
+    ctx = {}
+    await worker.startup(ctx)
+
+    # both are on one exit stack, so one failing close can't skip the other
+    with pytest.raises(RuntimeError, match="export failed"):
+        await worker.shutdown(ctx)
+
+    assert s3.closed is True
+
+
 def test_worker_settings_register_the_lifecycle_hooks_not_as_jobs():
     # hooks listed in `functions` would never run at startup
     assert worker.WorkerSettings.on_startup is worker.startup

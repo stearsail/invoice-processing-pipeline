@@ -6,6 +6,7 @@ import aioboto3
 from arq import Retry, cron
 from arq.connections import RedisSettings
 from arq.jobs import Job as ArqJob, JobStatus
+from langfuse import get_client
 from sqlalchemy.exc import OperationalError
 from invoice_pipeline.logging_config import setup_logging
 from invoice_pipeline.storage.client import build_s3_client
@@ -172,14 +173,16 @@ async def startup(ctx):
     stack = AsyncExitStack()
     session = aioboto3.Session()
     s3_client = await stack.enter_async_context(
-        build_s3_client(session, endpoint_url=config.S3_ENDPOINT_URL)
+        build_s3_client(session, endpoint_url=config.S3_ENDPOINT_URL),
     )
+    lf_client = get_client()
     ctx["s3_client"] = s3_client
-    ctx["s3_stack"] = stack
+    ctx["stack"] = stack
+    stack.callback(lf_client.shutdown)
 
 
 async def shutdown(ctx) -> None:
-    await ctx["s3_stack"].aclose()
+    await ctx["stack"].aclose()
 
 
 class WorkerSettings:
