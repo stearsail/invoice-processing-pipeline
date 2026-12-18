@@ -77,7 +77,13 @@ def _build(specialist_result=None, frontier_result=None):
 
 def _initial_state(**overrides):
     # mirrors run_extraction's input; the run_extraction tests below catch drift
-    state = {"job_id": 1, "image": b"image-bytes", "extractions": [], "selected": None}
+    state = {
+        "job_id": 1,
+        "image": b"image-bytes",
+        "extractions": [],
+        "selected": None,
+        "trace_id": None,
+    }
     state.update(overrides)
     return state
 
@@ -257,6 +263,19 @@ async def test_persisted_rows_carry_model_name_and_json_safe_payloads(persisted)
     assert rows[1].issues[0]["category"] == "mismatch"
     # write_extractions numbers the run; the node must not guess it
     assert all(r.run is None for r in rows)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("trace_id", ["a" * 32, None])
+async def test_every_persisted_row_carries_the_runs_trace_id(persisted, trace_id):
+    graph, _, _ = _build(
+        specialist_result=_failed("invalid_output: x", model="qwen-ft"),
+        frontier_result=_extracted(_unreconciled_invoice(), model="claude-test"),
+    )
+
+    await graph.ainvoke(_initial_state(trace_id=trace_id), config=_LOOP_GUARD)
+
+    assert [r.trace_id for r in _rows(persisted)] == [trace_id, trace_id]
 
 
 # --- issues are for the reviewer, never a reason to call the frontier -------
@@ -492,7 +511,7 @@ async def test_run_extraction_routing_and_final_extraction(
     graph, _, frontier = _build(specialist_result, frontier_result)
     monkeypatch.setattr(runner, "graph", graph.with_config(_LOOP_GUARD))
 
-    result = await runner.run_extraction(job_id=1, img=b"image-bytes")
+    result = await runner.run_extraction(job_id=1, img=b"image-bytes", trace_id=None)
 
     assert len(frontier.calls) == frontier_calls
     final = _final(_rows(persisted))

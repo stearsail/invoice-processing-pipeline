@@ -100,6 +100,7 @@ async def persist_extractions(state: State) -> dict:
             raw_output=record.raw_output,
             issues=[issue.model_dump(mode="json") for issue in record.issues],
             is_final=index == state["selected"],
+            trace_id=state["trace_id"],
         )
         for index, record in enumerate(state["extractions"])
     ]

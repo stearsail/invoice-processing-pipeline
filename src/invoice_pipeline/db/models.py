@@ -62,6 +62,8 @@ class Extraction(SQLModel, table=True):
     trigger: Literal["initial", "parse_fallback", "reconcile_retry"] = Field(
         sa_type=String
     )
+    # None for rows from before tracing and for runs with tracing off
+    trace_id: str | None = Field(default=None)
 
 
 class Job(SQLModel, table=True):

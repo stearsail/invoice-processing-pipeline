@@ -8,9 +8,13 @@ from langfuse.langchain import CallbackHandler
 class ExtractionResult:
     status: Literal["complete", "extraction_failed"]
     error: str | None = None
+    final_extractor: Literal["specialist", "frontier"] | None = None
+    issue_count: int | None = None
 
 
-async def run_extraction(job_id: int, img: bytes) -> ExtractionResult:
+async def run_extraction(
+    job_id: int, img: bytes, trace_id: str | None
+) -> ExtractionResult:
     handler = CallbackHandler()
     final_state = await graph.ainvoke(
         config={"callbacks": [handler]},
@@ -19,6 +23,7 @@ async def run_extraction(job_id: int, img: bytes) -> ExtractionResult:
             "image": img,
             "extractions": [],
             "selected": None,
+            "trace_id": trace_id,
         },
     )
     if final_state["selected"] is None:
@@ -27,4 +32,9 @@ async def run_extraction(job_id: int, img: bytes) -> ExtractionResult:
             status="extraction_failed",
             error="; ".join(r.parse_error for r in final_state["extractions"]),
         )
-    return ExtractionResult(status="complete")
+    selected = final_state["extractions"][final_state["selected"]]
+    return ExtractionResult(
+        status="complete",
+        final_extractor=selected.extractor,
+        issue_count=len(selected.issues),
+    )

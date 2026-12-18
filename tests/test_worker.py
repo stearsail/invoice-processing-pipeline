@@ -1,7 +1,8 @@
 import asyncio
 import logging
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import anthropic
 import httpx
@@ -82,10 +83,10 @@ async def test_run_extraction_job_downloads_the_key_and_extracts_its_bytes(
     fake_run = AsyncMock(return_value=ExtractionResult(status="complete"))
     monkeypatch.setattr(worker, "run_extraction", fake_run)
 
-    await worker._run_extraction_job(_S3, 7, "uploads/a1b2.png")
+    await worker._run_extraction_job(_S3, 7, "uploads/a1b2.png", "t1")
 
     stored_image.assert_awaited_once_with(s3_client=_S3, key="uploads/a1b2.png")
-    fake_run.assert_awaited_once_with(job_id=7, img=b"image-bytes")
+    fake_run.assert_awaited_once_with(job_id=7, img=b"image-bytes", trace_id="t1")
 
 
 @pytest.mark.anyio
@@ -146,6 +147,126 @@ async def test_process_job_marks_extraction_failed_when_no_invoice_extracted(
         updated = await query_job(session, job.id)
     assert updated.status == "extraction_failed"
     assert "Extraction failed entirely" in updated.error
+
+
+class _FakeSpan:
+    # records what the worker reports to Langfuse
+    def __init__(self):
+        self.output = None
+        self.scores = {}
+
+    def update(self, **kwargs):
+        self.output = kwargs.get("output")
+        return self
+
+    def score_trace(self, *, name, value, **kwargs):
+        self.scores[name] = (value, kwargs.get("data_type"))
+
+
+def _traced(monkeypatch) -> tuple[_FakeSpan, MagicMock, list[dict]]:
+    span, client, propagated = _FakeSpan(), MagicMock(), []
+    client.start_as_current_observation.return_value = nullcontext(span)
+    monkeypatch.setattr(worker, "get_client", lambda: client)
+
+    def _propagate(**attributes):
+        propagated.append(attributes)
+        return nullcontext()
+
+    monkeypatch.setattr(worker, "propagate_attributes", _propagate)
+    return span, client, propagated
+
+
+@pytest.mark.anyio
+async def test_successful_run_scores_its_final_extractor_and_issue_count(
+    in_memory_session_factory, monkeypatch
+):
+    job = await _make_job(in_memory_session_factory)
+    span, _, _ = _traced(monkeypatch)
+    result = ExtractionResult(
+        status="complete", final_extractor="frontier", issue_count=2
+    )
+    monkeypatch.setattr(worker, "run_extraction", AsyncMock(return_value=result))
+
+    await worker.process_job(_job_ctx(1), job.id, job.file_key)
+
+    assert span.output == "complete"
+    assert span.scores == {
+        "final_extractor": ("frontier", "CATEGORICAL"),
+        "reconciliation_issues": (2, "NUMERIC"),
+    }
+
+
+@pytest.mark.anyio
+async def test_total_failure_scores_no_extractor_and_no_issue_count(
+    in_memory_session_factory, monkeypatch
+):
+    job = await _make_job(in_memory_session_factory)
+    span, _, _ = _traced(monkeypatch)
+    result = ExtractionResult(status="extraction_failed", error="invalid_output: x")
+    monkeypatch.setattr(worker, "run_extraction", AsyncMock(return_value=result))
+
+    await worker.process_job(_job_ctx(1), job.id, job.file_key)
+
+    # nothing was reconciled, so an issue count of 0 would read as a clean invoice
+    assert span.scores == {"final_extractor": ("none", "CATEGORICAL")}
+
+
+@pytest.mark.anyio
+async def test_each_attempt_is_traced_with_the_job_as_its_session(
+    in_memory_session_factory, monkeypatch
+):
+    job = await _make_job(in_memory_session_factory)
+    _, client, propagated = _traced(monkeypatch)
+    result = ExtractionResult(status="complete")
+    monkeypatch.setattr(worker, "run_extraction", AsyncMock(return_value=result))
+
+    await worker.process_job(_job_ctx(2), job.id, job.file_key)
+
+    client.start_as_current_observation.assert_called_once()
+    # the SDK drops a session id that isn't a string
+    assert propagated == [{"session_id": str(job.id), "metadata": {"attempt": 2}}]
+
+
+@pytest.mark.anyio
+async def test_the_open_spans_trace_id_reaches_the_extraction(
+    in_memory_session_factory, monkeypatch
+):
+    job = await _make_job(in_memory_session_factory)
+    _, client, _ = _traced(monkeypatch)
+    client.get_current_trace_id.return_value = "a" * 32
+    fake_run = AsyncMock(return_value=ExtractionResult(status="complete"))
+    monkeypatch.setattr(worker, "run_extraction", fake_run)
+
+    await worker.process_job(_job_ctx(1), job.id, job.file_key)
+
+    assert fake_run.await_args.kwargs["trace_id"] == "a" * 32
+
+
+@pytest.mark.anyio
+async def test_trace_id_is_none_when_tracing_is_off(
+    in_memory_session_factory, monkeypatch
+):
+    # the real client, switched off by conftest: span.trace_id would be 32 zeros here
+    job = await _make_job(in_memory_session_factory)
+    fake_run = AsyncMock(return_value=ExtractionResult(status="complete"))
+    monkeypatch.setattr(worker, "run_extraction", fake_run)
+
+    await worker.process_job(_job_ctx(1), job.id, job.file_key)
+
+    assert fake_run.await_args.kwargs["trace_id"] is None
+
+
+@pytest.mark.anyio
+async def test_a_rerun_that_skips_extraction_opens_no_trace(
+    in_memory_session_factory, monkeypatch
+):
+    job = await _make_job(in_memory_session_factory)
+    await _with_extractions(in_memory_session_factory, job, final=True)
+    _, client, _ = _traced(monkeypatch)
+
+    await worker.process_job(_job_ctx(2), job.id, job.file_key)
+
+    client.start_as_current_observation.assert_not_called()
 
 
 _REQUEST = httpx.Request("POST", "http://vllm.test/v1/chat/completions")

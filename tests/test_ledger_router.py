@@ -1,7 +1,7 @@
 import logging
 from datetime import UTC, datetime
 from decimal import Decimal
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import HTTPException
@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlmodel import SQLModel, func, select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
+from invoice_pipeline.api.routers import ledger
 from invoice_pipeline.api.routers.ledger import (
     _to_response,
     delete_job_by_id,
@@ -203,7 +204,7 @@ async def _job_with_status(
     )
 
 
-async def _extracted_job(session, invoice: Invoice) -> Job:
+async def _extracted_job(session, invoice: Invoice, trace_id: str | None = None) -> Job:
     # what the worker leaves behind: a complete job with one final extraction
     job = await _job_with_status(session, "complete")
     await write_extractions(
@@ -217,6 +218,7 @@ async def _extracted_job(session, invoice: Invoice) -> Job:
                 trigger="initial",
                 invoice_data=invoice.model_dump(mode="json"),
                 is_final=True,
+                trace_id=trace_id,
             )
         ],
     )
@@ -339,6 +341,57 @@ async def test_approving_a_total_failure_has_no_model_output_to_compare(session)
     assert response.extraction is None
     assert response.ledger_entry.source_extraction_id is None
     assert response.ledger_entry.corrected is None
+
+
+@pytest.fixture
+def scores(monkeypatch) -> list[dict]:
+    client = MagicMock()
+    monkeypatch.setattr(ledger, "get_client", lambda: client)
+    sent = []
+    client.create_score.side_effect = lambda **score: sent.append(score)
+    return sent
+
+
+@pytest.mark.anyio
+async def test_approval_scores_the_extractions_trace(session, scores):
+    job = await _extracted_job(session, _invoice(), trace_id="t1")
+
+    await edit_job(
+        job_id=job.id, invoice=_invoice(invoice_number="INV-1"), session=session
+    )
+
+    [score] = scores
+    assert score["trace_id"] == "t1"
+    assert score["value"] is True
+    # without an explicit type, True is stored as the number 1.0
+    assert score["data_type"] == "BOOLEAN"
+
+
+@pytest.mark.anyio
+async def test_reapproving_overwrites_the_score_instead_of_adding_one(session, scores):
+    job = await _extracted_job(session, _invoice(), trace_id="t1")
+
+    await edit_job(
+        job_id=job.id, invoice=_invoice(invoice_number="INV-1"), session=session
+    )
+    await edit_job(job_id=job.id, invoice=_invoice(), session=session)
+
+    first, second = scores
+    assert (first["value"], second["value"]) == (True, False)
+    # Langfuse updates a score only when both the id and the timestamp match
+    assert first["score_id"] == second["score_id"]
+    assert first["timestamp"] == second["timestamp"]
+
+
+@pytest.mark.anyio
+async def test_approval_without_a_trace_sends_no_score(session, scores):
+    untraced = await _extracted_job(session, _invoice())
+    no_draft = await _failed_job(session)
+
+    for job in (untraced, no_draft):
+        await edit_job(job_id=job.id, invoice=_invoice(), session=session)
+
+    assert scores == []
 
 
 @pytest.mark.anyio

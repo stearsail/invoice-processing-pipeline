@@ -7,6 +7,7 @@ from arq import Retry, cron
 from arq.connections import RedisSettings
 from arq.jobs import Job as ArqJob, JobStatus
 from langfuse import get_client, propagate_attributes
+from langfuse.api import ScoreDataType
 from sqlalchemy.exc import OperationalError
 from invoice_pipeline.logging_config import setup_logging
 from invoice_pipeline.storage.client import build_s3_client
@@ -61,10 +62,10 @@ def _describe_error(exc: BaseException) -> str:
 
 
 async def _run_extraction_job(
-    s3_client: S3Client, job_id: int, key: str
+    s3_client: S3Client, job_id: int, key: str, trace_id: str | None
 ) -> ExtractionResult:
     img = await get_upload_s3(s3_client=s3_client, key=key)
-    return await run_extraction(job_id=job_id, img=img)
+    return await run_extraction(job_id=job_id, img=img, trace_id=trace_id)
 
 
 async def process_job(ctx, job_id, key):
@@ -98,9 +99,24 @@ async def process_job(ctx, job_id, key):
                 session_id=str(job_id), metadata={"attempt": ctx["job_try"]}
             ),
         ):
+            trace_id = get_client().get_current_trace_id()
             async with asyncio.timeout(EXTRACTION_DEADLINE_S):
-                result = await _run_extraction_job(ctx["s3_client"], job_id, key)
-                span.update(output=result.status)
+                result = await _run_extraction_job(
+                    ctx["s3_client"], job_id, key, trace_id
+                )
+            span.update(output=result.status)
+            span.score_trace(
+                name="final_extractor",
+                value=result.final_extractor or "none",
+                data_type=ScoreDataType.CATEGORICAL,
+            )
+            # a 0 for a run with nothing to reconcile would drag the average down
+            if result.issue_count is not None:
+                span.score_trace(
+                    name="reconciliation_issues",
+                    value=result.issue_count,
+                    data_type=ScoreDataType.NUMERIC,
+                )
     except Exception as e:
         if (
             ctx["job_try"] < WorkerSettings.max_tries

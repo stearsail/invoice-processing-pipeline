@@ -1,6 +1,8 @@
 from arq import ArqRedis
 from fastapi import APIRouter, HTTPException, Depends
 import logging
+from langfuse import get_client
+from langfuse.api import ScoreDataType
 from pydantic import ValidationError
 from sqlmodel.ext.asyncio.session import AsyncSession
 from invoice_pipeline.api.schema.responses import (
@@ -168,6 +170,15 @@ async def edit_job(
             detail=f"Job {job_id} is {job.status}; only finished jobs can be approved",
         )
     approved_entry = await approve_job(session=session, job_id=job_id, invoice=invoice)
+    if extraction is not None and extraction.trace_id is not None:
+        get_client().create_score(
+            name="invoice-edit",
+            trace_id=extraction.trace_id,
+            value=approved_entry.corrected,
+            data_type=ScoreDataType.BOOLEAN,
+            score_id=f"{extraction.trace_id}_corrected",
+            timestamp=extraction.created_at,
+        )
     return _to_response(job, extraction, approved_entry)
 
 

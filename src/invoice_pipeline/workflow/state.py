@@ -20,3 +20,4 @@ class State(TypedDict):
     image: bytes
     extractions: list[ExtractionRecord]
     selected: int | None
+    trace_id: str | None
